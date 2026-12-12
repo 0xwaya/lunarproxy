@@ -303,7 +303,10 @@ func TestRequestLifecyclePreservesStreaming(t *testing.T) {
 	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
 	defer srv.Close()
 
-	resp, err := http.Get(srv.URL + "/v1/chat/completions")
+	// POST, not GET: the lifecycle wrapper (and its flushing) only guards
+	// POST bodies — a GET would bypass the very path under test.
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +333,102 @@ func TestRequestLifecyclePreservesStreaming(t *testing.T) {
 	// chunks into a few milliseconds at the end.
 	if span := arrivals[3] - arrivals[0]; span < 100*time.Millisecond {
 		t.Errorf("SSE arrived buffered: all chunks within %v (stream spans ~180ms)", span)
+	}
+}
+
+func TestRequestLifecycleSSEKeepAlive(t *testing.T) {
+	// A silent stretch inside an SSE stream must not reach the client as
+	// silence: the watchdog injects comment lines (invisible to SSE parsers)
+	// between the real chunks.
+	oldA, oldC := sseKeepAliveAfter, sseKeepAliveCheck
+	sseKeepAliveAfter, sseKeepAliveCheck = 80*time.Millisecond, 10*time.Millisecond
+	defer func() { sseKeepAliveAfter, sseKeepAliveCheck = oldA, oldC }()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("upstream has no flusher")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: chunk0\n\n"))
+		flusher.Flush()
+		time.Sleep(400 * time.Millisecond) // several keep-alive windows of silence
+		_, _ = w.Write([]byte("data: chunk1\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	text := string(body)
+	i0 := strings.Index(text, "chunk0")
+	ik := strings.Index(text, ": keep-alive")
+	i1 := strings.Index(text, "chunk1")
+	if i0 < 0 || i1 < 0 {
+		t.Fatalf("chunks missing from %q", text)
+	}
+	if ik < 0 {
+		t.Fatalf("no keep-alive comment during the silent gap: %q", text)
+	}
+	if !(i0 < ik && ik < i1) {
+		t.Errorf("keep-alive should sit between the chunks: %q", text)
+	}
+}
+
+func TestRequestLifecycleNoKeepAliveForJSON(t *testing.T) {
+	// Injection is for event streams only: a JSON body must arrive exactly
+	// as the daemon sent it, however long the silence before it.
+	oldA, oldC := sseKeepAliveAfter, sseKeepAliveCheck
+	sseKeepAliveAfter, sseKeepAliveCheck = 30*time.Millisecond, 10*time.Millisecond
+	defer func() { sseKeepAliveAfter, sseKeepAliveCheck = oldA, oldC }()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != `{"ok":true}` {
+		t.Errorf("non-SSE response altered: %q", body)
 	}
 }
 

@@ -148,6 +148,7 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 			// Cold cache: fetch synchronously so this client still gets the
 			// real answer — a non-200 passes through verbatim (the daemon's
 			// own error body beats a rewritten one), a 200 is cached.
+			say("Models request: cache cold; fetching the list from the daemon")
 			f, err := mc.fetch(r.Context())
 			if err != nil {
 				if verbose {
@@ -167,8 +168,19 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 			mc.body, mc.ctype, mc.fetchedAt = body, ctype, time.Now()
 			mc.mu.Unlock()
 			mc.persist(body)
-		} else if time.Since(at) >= modelCacheTTL {
-			mc.kick()
+		} else {
+			// Every models read is a request too — report it, so a client
+			// retry that turns out to be a model-list fetch is visible.
+			age := "unknown (persisted snapshot)"
+			if !at.IsZero() {
+				age = time.Since(at).Round(time.Second).String()
+			}
+			if time.Since(at) >= modelCacheTTL {
+				mc.kick()
+				say("Models request: served from cache (age " + age + "; refresh kicked)")
+			} else {
+				say("Models request: served from cache (age " + age + ")")
+			}
 		}
 		w.Header().Set("Content-Type", ctype)
 		_, _ = w.Write(body)

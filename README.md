@@ -201,4 +201,17 @@ Received response
 - With no rewriter configured, startup passes `--clear-rewriter` to the
   daemon profile so a stale rewriter address (e.g. a passthrough port from a
   previous run, which is dead) can never linger and break requests.
-- `GET /v1/models` (served from cache) is not reported.
+- Models reads are reported too (`Models request: served from cache (age …)`
+  or a cold fetch), so a client retry that turns out to be a model-list
+  fetch is visible.
+
+## SSE keep-alive
+
+Clients with body timeouts (undici's `bodyTimeout` and kin) kill a stream
+that goes silent while the daemon prepares access or the model thinks — the
+access-preparation phase can take minutes with no bytes flowing after the
+rewrite notice. So whenever a streaming response goes quiet for 15 seconds,
+lunarproxy injects an SSE comment line (`: keep-alive`) — invisible to every
+SSE parser — which resets the client's silence timer. Injection never counts
+as `Received response` (that stays the daemon's first real byte), and
+non-streaming JSON responses are never touched.

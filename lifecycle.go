@@ -25,6 +25,18 @@ import (
 // variable so tests can shorten it.
 var stillWaitingAfter = 30 * time.Second
 
+// SSE keep-alive: clients with body timeouts (undici's bodyTimeout and kin)
+// kill a stream that goes silent while the daemon prepares access or the
+// model thinks. A comment line is invisible to every SSE parser, so whenever
+// a streaming response goes quiet for sseKeepAliveAfter, lunarproxy injects
+// one to keep the client alive. Variables so tests can shorten them.
+var (
+	sseKeepAliveAfter = 15 * time.Second
+	sseKeepAliveCheck = 2 * time.Second
+)
+
+const sseKeepAliveComment = ": keep-alive\n\n"
+
 // say prints one stage line to stdout.
 func say(line string) { fmt.Println(line) }
 
@@ -156,7 +168,11 @@ func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) htt
 			}
 			received()
 		}}
+		go lw.keepAliveWatchdog(done)
 		next.ServeHTTP(lw, r)
+		lw.mu.Lock()
+		lw.finished = true
+		lw.mu.Unlock()
 		close(done)
 		received() // a bodyless response (e.g. 204) still reports the stage
 	})
@@ -164,11 +180,29 @@ func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) htt
 
 // firstWriteWriter fires onFirst when the first response body byte is
 // written — headers alone do not count, so a slow non-streaming completion is
-// reported when its content actually arrives.
+// reported when its content actually arrives. It also tracks the response's
+// content type and last-write time so the keep-alive watchdog can inject an
+// SSE comment when a stream goes silent; all writes and injections are
+// serialized by mu.
 type firstWriteWriter struct {
 	http.ResponseWriter
-	onFirst func()
-	wrote   bool
+	onFirst     func()
+	mu          sync.Mutex
+	wrote       bool
+	headersSent bool
+	sse         bool
+	last        time.Time
+	finished    bool
+}
+
+// mark records that the response has started and refreshes the idle
+// timestamp. Callers hold mu.
+func (w *firstWriteWriter) mark() {
+	if !w.headersSent {
+		w.headersSent = true
+		w.sse = strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
+	}
+	w.last = time.Now()
 }
 
 func (w *firstWriteWriter) Write(p []byte) (int, error) {
@@ -176,7 +210,18 @@ func (w *firstWriteWriter) Write(p []byte) (int, error) {
 		w.wrote = true
 		w.onFirst()
 	}
-	return w.ResponseWriter.Write(p)
+	w.mu.Lock()
+	n, err := w.ResponseWriter.Write(p)
+	w.mark()
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *firstWriteWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	w.ResponseWriter.WriteHeader(code)
+	w.mark()
+	w.mu.Unlock()
 }
 
 // Flush forwards to the underlying writer when it supports flushing. This
@@ -185,8 +230,34 @@ func (w *firstWriteWriter) Write(p []byte) (int, error) {
 // implement http.Flusher, the reverse proxy's ResponseController would not
 // see a flusher, and every SSE stream would buffer until completion.
 func (w *firstWriteWriter) Flush() {
+	w.mu.Lock()
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
+	}
+	w.mu.Unlock()
+}
+
+// keepAliveWatchdog injects SSE comment lines while the stream is quiet. It
+// never touches onFirst: "Received response" stays the daemon's first byte,
+// not a heartbeat. Injection stops once the handler chain has returned.
+func (w *firstWriteWriter) keepAliveWatchdog(done <-chan struct{}) {
+	ticker := time.NewTicker(sseKeepAliveCheck)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			w.mu.Lock()
+			if !w.finished && w.headersSent && w.sse && time.Since(w.last) >= sseKeepAliveAfter {
+				_, _ = w.ResponseWriter.Write([]byte(sseKeepAliveComment))
+				if f, ok := w.ResponseWriter.(http.Flusher); ok {
+					f.Flush()
+				}
+				w.last = time.Now()
+			}
+			w.mu.Unlock()
+		}
 	}
 }
 
