@@ -157,5 +157,10 @@ on serve), and embedded Arti's state/cache (`~/.local/state/shadenet/arti`,
 
 - `POST/GET /v1/*` → proxied to zkapi-clientd (OpenAI-compatible; SSE
   streaming preserved via unbuffered flushing).
+- `GET /v1/models` → served stale-while-revalidate from an in-memory cache
+  warmed at startup (the daemon's own list fetch runs through the transport
+  tunnel and can take tens of seconds); a stale list is served rather than
+  failing while the daemon restarts, and the cache refreshes in the
+  background every 10 minutes.
 - `GET /healthz` → `{"lunarproxy":"ok","zkapi":"reachable|down","transport":{...}}`.
 - Optional `Authorization: Bearer <api_key>` on `/v1/*` when configured.
