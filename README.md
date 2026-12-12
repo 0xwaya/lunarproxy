@@ -1,0 +1,161 @@
+# lunarproxy
+
+One compact daemon that fronts three pluggable backends — **zkAPI** (private
+paid inference), **Tor** (system daemon), and **ShadeNet** (local shadenet
+proxy) — behind a single **OpenAI-compatible API**. Clients point at one place;
+lunarproxy wires and supervises the rest.
+
+Written in Go, standard library only.
+
+## What it does
+
+- **OpenAI-compatible API** (`/v1/chat/completions`, `/v1/models`, streaming
+  preserved) that reverse-proxies to the local `zkapi-clientd` daemon.
+  Optional Bearer-key auth; JSON 502 when zkapi is down.
+- **Transport-agnostic**: the same API serves `tor://`, `shadenet://` and
+  direct routing — lunarproxy configures the zkapi profile accordingly.
+- **One deposit flow for both networks**: `lunarproxy deposit` wraps each
+  backend's own CLI, prints a uniform banner (network, address, minimum
+  amount), streams the real output, forwards Ctrl-C (both flows are
+  resumable), and never prints tokens.
+- **Supervision**: starts/reuses the shadenet proxy and the zkapi daemon,
+  restarts crashed children (up to 8×), and shuts everything down on Ctrl-C —
+  at any phase (startup included), with a group SIGKILL sweep so no child or
+  helper survives. A second Ctrl-C force-quits immediately.
+
+## Install / build
+
+```
+cd lunarproxy
+go build -o lunarproxy .
+```
+
+## Quick start
+
+```
+lunarproxy config \
+  --transport shadenet \
+  --shadenet-addr 127.0.0.1:8118 \
+  --shadenet-token @shade-tree-node/.shadenet/proxy-token \
+  --shadenet-dir  shade-tree-node/.shadenet \
+  --shadenet-bin  shade-tree-node/target/release/shadenet \
+  --zkapi-bin     zkapi-clientd/zkapi-clientd \
+  --zkapi-config-dir ~/.config/zkapi \
+  --api-key my-secret
+lunarproxy deposit all     # stake ShadeNet + fund zkAPI (Ctrl-C pauses, resumable)
+lunarproxy start           # serves http://127.0.0.1:8790/v1
+```
+
+Then any OpenAI client works:
+
+```
+curl -s http://127.0.0.1:8790/v1/chat/completions \
+  -H 'Authorization: Bearer my-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"openai/gpt-oss-20b","messages":[{"role":"user","content":"hi"}]}'
+```
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `config` | Save settings (flags below). `none` clears most values. |
+| `status` | Show redacted config + component reachability. |
+| `deposit [zkapi\|shadenet\|all]` | Run the funding/stake flow for the chosen backend, including the zkapi interactive setup when the profile needs it. |
+| `start` | Configure + launch the stack and serve the API. Ctrl-C stops all. Runs the zkapi interactive setup itself when needed (TTY) — otherwise points at `deposit zkapi`. |
+| `version`, `help` | As expected. |
+
+### Config flags
+
+`--transport tor|shadenet|direct` · `--tor-addr` (default 127.0.0.1:9050) ·
+`--shadenet-addr` (default 127.0.0.1:8118) · `--shadenet-token` (`@file` reads
+it from a file; `none` clears) · `--shadenet-token-file` · `--shadenet-dir`
+(state dir with `config.toml`/`identity.json`; needed for `start` to spawn the
+proxy and for `deposit` to `init` a fresh identity) · `--shadenet-bin` ·
+`--zkapi-bin` · `--zkapi-config-dir` · `--zkapi-port` (default 8791) ·
+`--rewriter-url` / `--rewriter-model` (local rewriter LLM) · `--api-key`
+(optional Bearer key for lunarproxy's API; `none` clears) ·
+`--testnet-password` (the zkapi sepolia shared testnet password, set once;
+`@file` reads it from a file, `none` clears — it is passed to the daemon as
+`OA_ZKAPI_TESTNET_PASSWORD`, which overrides everything, so `start` and
+`deposit zkapi` never prompt for it) · `--env-file`
+(optional `KEY=VALUE` file sourced into child daemons — secrets stay out of
+config.json).
+
+Binaries are located by config path first, then `PATH`; there is no automatic
+search of the surrounding directories. Install the daemons however you like —
+record their locations with `--zkapi-bin` / `--shadenet-bin` (or rely on
+PATH). The zkapi profile and shadenet state dirs are likewise whatever you
+save with `--zkapi-config-dir` / `--shadenet-dir`; unset `shadenet-dir`
+falls back to the shadenet CLI's own default (`~/.config/shadenet`).
+
+Config lives at `~/.config/lunarproxy/config.json` (mode 0600; directory
+0700), override with `LUNARPROXY_CONFIG`.
+
+## Deposit flow details
+
+- **zkAPI**: runs `zkapi-clientd --config-dir DIR serve`. When the profile has
+  never been set up, the daemon exits asking for `config --setup` —
+  lunarproxy then runs that interactive flow itself (password prompts and
+  questions are forwarded verbatim; from a non-TTY context it instead points
+  you at `lunarproxy deposit zkapi`) and resumes. If `--testnet-password` is
+  configured, the daemon receives it via the environment and the setup prompt
+  is skipped entirely. While the private balance
+  is short it prints lunarproxy's banner with the network (as zkAPI words it,
+  e.g. *Ethereum Sepolia (test network)*), the funding address and the
+  minimum spending balance. Ctrl-C forwards to the daemon, which preserves
+  its recovery records; rerun to resume. When `Ready for inference.`
+  appears, the deposit is done.
+- **ShadeNet**: with no identity in `--shadenet-dir`, runs `shadenet init`
+  (interactive, forwarded verbatim); then `shadenet register-member`, printing
+  the stake amount, address and chain label (*Sepolia*, *Ethereum mainnet*,
+  *Holesky*). Ctrl-C pauses; rerun resumes. `member is already staked` is a
+  clean success.
+- Mainnet vs sepolia is always the backend's own wording — lunarproxy never
+  guesses the network.
+
+## Privacy notes
+
+- `--transport tor` requires your **system Tor** daemon (lunarproxy does not
+  manage it). `--transport shadenet` uses the local shadenet CONNECT proxy;
+  if it is not running, lunarproxy spawns it from `--shadenet-dir`.
+- lunarproxy only adds an auth hop locally; it never downgrades a transport.
+  zkAPI's rule stands: cover traffic and MCP delegation remain Tor-only.
+- The shadenet token is stored 0600 and redacted in `status`.
+
+## Backing up credentials and funds
+
+There is no single *file*, but you can converge on a single *directory*.
+Secrets live in exactly three places:
+
+1. **lunarproxy's own config** (`~/.config/lunarproxy/config.json`): the
+   OpenAI-endpoint API key and the shadenet proxy token (keep it inline,
+   not `@file`/`token_file`, or back those files up too).
+2. **The zkapi profile** (`--zkapi-config-dir`): everything zkAPI — the
+   local signing key, note state, `funding/` deposit/recovery records and
+   the per-deployment wallet directories. The daemon itself says it:
+   *"The signing key stays in your private zkAPI client config directory;
+   back up that directory."*
+3. **The shadenet state dir** (`--shadenet-dir`): `identity.json`
+   (membership identity), `funding.key` (the wallet key that controls your
+   staked bond — lose it and the stake is unrecoverable) and `proxy-token`
+   (the CONNECT credential).
+
+Point both backends inside lunarproxy's config dir and one backup covers
+everything:
+
+```
+lunarproxy config --zkapi-config-dir ~/.config/lunarproxy/zkapi \
+                  --shadenet-dir      ~/.config/lunarproxy/shadenet
+```
+
+Regenerable and safe to skip: `daemon.lock`, `management-token` (recreated
+on serve), and embedded Arti's state/cache (`~/.local/state/shadenet/arti`,
+`~/.cache/shadenet/arti` — Tor directory/guard state only, no secrets).
+
+## API surface
+
+- `POST/GET /v1/*` → proxied to zkapi-clientd (OpenAI-compatible; SSE
+  streaming preserved via unbuffered flushing).
+- `GET /healthz` → `{"lunarproxy":"ok","zkapi":"reachable|down","transport":{...}}`.
+- Optional `Authorization: Bearer <api_key>` on `/v1/*` when configured.
