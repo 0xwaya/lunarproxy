@@ -103,7 +103,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 	}}
 
 	caps := &lineCapture{}
-	srv := httptest.NewServer(requestLifecycle(rp, false, caps.say))
+	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(caps.say)))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -130,8 +130,8 @@ func TestRequestLifecycleStages(t *testing.T) {
 	if lines[0] != wantFirst {
 		t.Errorf("first line = %q, want %q", lines[0], wantFirst)
 	}
-	if lines[len(lines)-1] != "Received response" {
-		t.Errorf("last line = %q, want %q", lines[len(lines)-1], "Received response")
+	if lines[len(lines)-1] != "Received response: [0 chars]" {
+		t.Errorf("last line = %q, want %q", lines[len(lines)-1], "Received response: [0 chars]")
 	}
 	sawWaiting := false
 	for _, l := range lines {
@@ -145,7 +145,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 
 	// A rewriter configured changes the destination wording.
 	caps.reset()
-	rwSrv := httptest.NewServer(requestLifecycle(rp, true, caps.say))
+	rwSrv := httptest.NewServer(requestLifecycle(rp, true, lineSink(caps.say)))
 	defer rwSrv.Close()
 	resp2, err := http.Post(rwSrv.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
@@ -167,6 +167,165 @@ func TestRequestLifecycleStages(t *testing.T) {
 	getResp.Body.Close()
 	if lines := caps.snapshot(); len(lines) != 0 {
 		t.Errorf("GET should not be reported, got %q", lines)
+	}
+}
+
+// meterCapture records the live response-counter line and its final value.
+type meterCapture struct {
+	mu   sync.Mutex
+	live []string
+	done []string
+}
+
+func (c *meterCapture) sink() *stageSink {
+	return &stageSink{
+		Line: func(string) {},
+		Live: func(s string) { c.mu.Lock(); c.live = append(c.live, s); c.mu.Unlock() },
+		Done: func(s string) { c.mu.Lock(); c.done = append(c.done, s); c.mu.Unlock() },
+	}
+}
+
+func (c *meterCapture) snapshot() (live, done []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.live...), append([]string(nil), c.done...)
+}
+
+func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+
+	// The daemon's immediate preview: reasoning content plus the
+	// zkapi_rewrite marker. It must not start the response counter.
+	prelude := "data: " + `{"choices":[{"delta":{"reasoning_content":"[zkapi prompt rewrite — NOT target-model thinking]\n\"Provide information about dogs.\"\n[end prompt rewrite]"}}],"zkapi_rewrite":{"source":"x","message_index":0,"texts":["Provide information about dogs."]}}` + "\n\n"
+	m.Observe([]byte(prelude), true)
+	// Target-model reasoning is not the answer either.
+	m.Observe([]byte("data: "+`{"choices":[{"delta":{"reasoning_content":"thinking about dogs"}}]}`+"\n\n"), true)
+	if live, _ := caps.snapshot(); len(live) != 0 {
+		t.Fatalf("prelude/reasoning started the response: %q", live)
+	}
+
+	// Real answer text, split across writes and an SSE event boundary.
+	m.Observe([]byte("data: "+`{"choices":[{"delta":{"content":"Hel"}}]}`+"\n\n"), true)
+	// A keep-alive comment is invisible, and a JSON event may be split across
+	// arbitrary write boundaries.
+	m.Observe([]byte(": keep-alive\n\n"+"data: "+`{"choices":[{"delta":{"content":"`), true)
+	m.Observe([]byte(`lo"}}]}`+"\n\n"), true)
+	m.Observe([]byte("data: [DONE]\n\n"), true)
+	m.Finish()
+
+	live, done := caps.snapshot()
+	want := []string{"Received response: [3 chars]", "Received response: [5 chars]"}
+	if len(live) != len(want) {
+		t.Fatalf("live lines = %q, want %q", live, want)
+	}
+	for i := range want {
+		if live[i] != want[i] {
+			t.Errorf("live[%d] = %q, want %q", i, live[i], want[i])
+		}
+	}
+	if len(done) != 1 || done[0] != "Received response: [5 chars]" {
+		t.Errorf("final line = %q", done)
+	}
+}
+
+func TestResponseMeterNonStreamingJSON(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+	// Split the body mid-JSON: the stage starts when real bytes arrive and
+	// the count becomes exact once the payload parses.
+	m.Observe([]byte(`{"choices":[{"message":{"content":"hel`), false)
+	m.Observe([]byte(`lo world"}}]}`), false)
+	m.Finish()
+	live, done := caps.snapshot()
+	if len(live) < 2 || live[0] != "Received response: [0 chars]" {
+		t.Fatalf("live lines = %q", live)
+	}
+	if live[len(live)-1] != "Received response: [11 chars]" {
+		t.Errorf("final live line = %q", live[len(live)-1])
+	}
+	if len(done) != 1 || done[0] != "Received response: [11 chars]" {
+		t.Errorf("final line = %q", done)
+	}
+
+	// An error body is still a server response; its message is counted.
+	caps = &meterCapture{}
+	m = &responseMeter{sink: caps.sink()}
+	m.Observe([]byte(`{"error":{"message":"policy unavailable"}}`), false)
+	m.Finish()
+	live, _ = caps.snapshot()
+	if len(live) == 0 || live[len(live)-1] != "Received response: [18 chars]" {
+		t.Errorf("error response lines = %q", live)
+	}
+}
+
+func TestRequestLifecycleCounterAndImmediateForward(t *testing.T) {
+	caps := &meterCapture{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("upstream has no flusher")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		// The local rewrite prelude arrives immediately and must not count.
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"reasoning_content":"rewrite notice"}}],"zkapi_rewrite":{"texts":["rewritten"]}}` + "\n\n"))
+		flusher.Flush()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n"))
+		flusher.Flush()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":" there"}}]}` + "\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, true, caps.sink()))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	// Read the prelude first, then the real chunks. If the proxy buffered the
+	// response, both content chunks would arrive together at the end instead
+	// of ~150ms apart.
+	br := bufio.NewReader(resp.Body)
+	var arrivals []time.Duration
+	start := time.Now()
+	for {
+		line, rerr := br.ReadString('\n')
+		if strings.HasPrefix(line, "data:") && !strings.Contains(line, "rewrite") {
+			arrivals = append(arrivals, time.Since(start))
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if len(arrivals) != 2 {
+		t.Fatalf("content chunks = %d, want 2", len(arrivals))
+	}
+	if span := arrivals[1] - arrivals[0]; span < 80*time.Millisecond {
+		t.Errorf("content chunks arrived together (%v); response was buffered", span)
+	}
+	live, done := caps.snapshot()
+	if len(live) != 2 || live[0] != "Received response: [2 chars]" || live[1] != "Received response: [8 chars]" {
+		t.Errorf("live counter = %q", live)
+	}
+	if len(done) != 1 || done[0] != "Received response: [8 chars]" {
+		t.Errorf("final counter = %q", done)
 	}
 }
 
@@ -300,7 +459,7 @@ func TestRequestLifecyclePreservesStreaming(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
 	defer srv.Close()
 
 	// POST, not GET: the lifecycle wrapper (and its flushing) only guards
@@ -370,7 +529,7 @@ func TestRequestLifecycleSSEKeepAlive(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -417,7 +576,7 @@ func TestRequestLifecycleNoKeepAliveForJSON(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",

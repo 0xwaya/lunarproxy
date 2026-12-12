@@ -176,14 +176,24 @@ Every `POST /v1/*` prints its main stages to stdout, even in default
 ```
 Request received: "Tell me about dogs .... [184 chars]". Sending to remote model
 Still waiting... 30s
-Received response
+Received response: [342 chars]
 ```
 
 - The preview is the last user message (or a completions `prompt`),
   whitespace-normalized and truncated; `[N chars]` is the full length.
   Bodies over 8 MB are proxied unreported rather than buffered.
-- `Still waiting...` ticks every 30s until the first response byte; for
-  streaming requests that is the first chunk, for JSON the completed body.
+- `Received response: [N chars]` is a live counter of answer text received
+  from the target model; on a terminal it updates in place as the response
+  grows (redirected output prints the first and final values). The daemon's
+  local rewrite prelude is not a response — it arrives before lease
+  acquisition and target inference — so it neither starts the counter nor
+  stops `Still waiting...`; target reasoning deltas are likewise not answer
+  text. Tool calls start the counter with no text. Each response write is
+  forwarded to the client before the counter parses it, so reporting never
+  buffers the stream.
+- `Still waiting...` ticks every 30s until the real response starts; for
+  streaming requests that is the first answer content, for JSON the
+  completed body.
 - With a rewriter configured, the daemon's rewrite calls are routed through
   lunarproxy's loopback passthrough (it hands the daemon that address as
   `--rewriter-url`), so the rewrite stage is reported too:
@@ -213,5 +223,5 @@ access-preparation phase can take minutes with no bytes flowing after the
 rewrite notice. So whenever a streaming response goes quiet for 15 seconds,
 lunarproxy injects an SSE comment line (`: keep-alive`) — invisible to every
 SSE parser — which resets the client's silence timer. Injection never counts
-as `Received response` (that stays the daemon's first real byte), and
-non-streaming JSON responses are never touched.
+as `Received response` (that starts at the target's first real answer
+content), and non-streaming JSON responses are never touched.

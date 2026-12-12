@@ -59,7 +59,7 @@ func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, hasRewriter bool) (
 		}
 		_ = json.NewEncoder(w).Encode(state)
 	})
-	mux.Handle("/v1/", withAuth(requestLifecycle(rp, hasRewriter, say), apiKey))
+	mux.Handle("/v1/", withAuth(requestLifecycle(rp, hasRewriter, stdoutSink()), apiKey))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)

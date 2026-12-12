@@ -15,10 +15,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // stillWaitingAfter is the interval between "Still waiting..." ticks. A
@@ -37,8 +39,79 @@ var (
 
 const sseKeepAliveComment = ": keep-alive\n\n"
 
-// say prints one stage line to stdout.
-func say(line string) { fmt.Println(line) }
+// stageSink receives the console's stage output. Line prints a
+// newline-terminated stage; Live shows or replaces the current in-place line;
+// Done finalizes the in-place line with its final text.
+type stageSink struct {
+	Line func(string)
+	Live func(string)
+	Done func(string)
+}
+
+// Terminal-aware in-place stage line. On a terminal the live line is redrawn
+// with a carriage return and an erase-line sequence; on redirected output
+// only the first value and the final value are printed, so logs stay readable
+// instead of collecting one line per token.
+var console = struct {
+	sync.Mutex
+	tty  bool
+	live bool
+	text string
+}{tty: stdoutIsTerminal()}
+
+func stdoutIsTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0 && os.Getenv("TERM") != "dumb"
+}
+
+// say prints one stage line to stdout, finalizing any live response counter
+// first so the two never overwrite each other.
+func say(line string) {
+	console.Lock()
+	defer console.Unlock()
+	if console.live {
+		fmt.Fprintln(os.Stdout)
+		console.live, console.text = false, ""
+	}
+	fmt.Fprintln(os.Stdout, line)
+}
+
+func liveLine(line string) {
+	console.Lock()
+	defer console.Unlock()
+	if console.tty {
+		fmt.Fprintf(os.Stdout, "\r\033[K%s", line)
+		console.live, console.text = true, line
+		return
+	}
+	if !console.live {
+		fmt.Fprintln(os.Stdout, line)
+		console.live = true
+	}
+	console.text = line
+}
+
+func doneLine(line string) {
+	console.Lock()
+	defer console.Unlock()
+	if console.tty {
+		fmt.Fprintf(os.Stdout, "\r\033[K%s\n", line)
+	} else if console.text != line {
+		fmt.Fprintln(os.Stdout, line)
+	}
+	console.live, console.text = false, ""
+}
+
+// stdoutSink is the sink used by the real API handler.
+func stdoutSink() *stageSink {
+	return &stageSink{Line: say, Live: liveLine, Done: doneLine}
+}
+
+// lineSink adapts a plain line collector to a sink; used by tests that only
+// care about the stage sequence.
+func lineSink(say func(string)) *stageSink {
+	return &stageSink{Line: say, Live: say, Done: func(string) {}}
+}
 
 // maxTeeBody is the largest request body lunarproxy buffers to preview; a
 // larger POST is proxied untouched and stays unreported rather than risking a
@@ -113,11 +186,233 @@ func contentText(raw json.RawMessage) string {
 	return strings.Join(texts, " ")
 }
 
+// responseMeter turns a proxied response body into a running answer-character
+// count. It deliberately measures only target-model answer text: the daemon's
+// local rewrite prelude is a reasoning_content delta (optionally carrying a
+// zkapi_rewrite marker) and arrives before any target response exists, so it
+// must not start "Received response". Reasoning deltas are likewise not the
+// answer; tool calls count as response activity but carry no answer text.
+type responseMeter struct {
+	sink    *stageSink
+	onStart func()
+
+	modeSet      bool
+	sse          bool
+	buf          []byte // SSE event bytes, or the non-SSE JSON body
+	chars        int
+	started      bool
+	lastReported int
+}
+
+func (m *responseMeter) line() string {
+	return fmt.Sprintf("Received response: [%d chars]", m.chars)
+}
+
+// report publishes the current count, starting the stage on the first real
+// response activity.
+func (m *responseMeter) report() {
+	if m.started && m.chars == m.lastReported {
+		return
+	}
+	if !m.started {
+		m.started = true
+		if m.onStart != nil {
+			m.onStart()
+		}
+	}
+	m.lastReported = m.chars
+	m.sink.Live(m.line())
+}
+
+// Observe accounts for forwarded response bytes. It is called after the
+// bytes have been written to the client, so reporting can never delay or
+// buffer the response.
+func (m *responseMeter) Observe(p []byte, sse bool) {
+	if len(p) == 0 {
+		return
+	}
+	if !m.modeSet {
+		m.modeSet, m.sse = true, sse
+	}
+	if !m.sse {
+		m.buf = append(m.buf, p...)
+		m.observeJSON()
+		return
+	}
+	m.buf = append(m.buf, p...)
+	dirty := false
+	for {
+		raw, rest, ok := nextSSEEvent(m.buf)
+		if !ok {
+			break
+		}
+		m.buf = rest
+		if m.consumeSSEEvent(raw) {
+			dirty = true
+		}
+	}
+	if len(m.buf) > 8<<20 {
+		// A malformed event larger than any legitimate response: stop
+		// parsing rather than growing without bound.
+		m.buf = nil
+	}
+	if dirty {
+		m.report()
+	}
+}
+
+// Finish flushes any final accounting and closes the in-place line.
+func (m *responseMeter) Finish() {
+	if !m.modeSet {
+		return
+	}
+	if m.sse {
+		dirty := false
+		if len(bytes.TrimSpace(m.buf)) > 0 {
+			dirty = m.consumeSSEEvent(m.buf)
+			m.buf = nil
+		}
+		if dirty {
+			m.report()
+		}
+	} else if len(m.buf) > 0 {
+		m.observeJSON()
+	}
+	if m.started {
+		m.sink.Done(m.line())
+	}
+}
+
+// nextSSEEvent splits one event from buf at a blank line. It accepts LF and
+// CRLF line endings and returns the event without its terminating blank line.
+func nextSSEEvent(buf []byte) (raw, rest []byte, ok bool) {
+	lineStart := 0
+	for i := 0; i < len(buf); i++ {
+		if buf[i] != '\n' {
+			continue
+		}
+		line := bytes.TrimSuffix(buf[lineStart:i], []byte("\r"))
+		if len(line) == 0 {
+			return buf[:lineStart], buf[i+1:], true
+		}
+		lineStart = i + 1
+	}
+	return nil, buf, false
+}
+
+// consumeSSEEvent parses one event and adds its target-model answer text to
+// the count. Returns whether anything counted as response activity.
+func (m *responseMeter) consumeSSEEvent(raw []byte) bool {
+	data := sseEventData(raw)
+	if data == "" || data == "[DONE]" {
+		return false
+	}
+	chars, activity := responseJSONText([]byte(data))
+	if !activity {
+		return false
+	}
+	m.chars += chars
+	return true
+}
+
+// sseEventData joins an event's data lines per the SSE format, ignoring
+// comments (including lunarproxy's own keep-alive) and non-data fields.
+func sseEventData(raw []byte) string {
+	var data []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if value, ok := strings.CutPrefix(line, "data:"); ok {
+			data = append(data, strings.TrimPrefix(value, " "))
+		}
+	}
+	return strings.Join(data, "\n")
+}
+
+// observeJSON handles a non-streaming response. Most arrive in one write and
+// are counted immediately; a split body is counted once it becomes valid.
+func (m *responseMeter) observeJSON() {
+	if chars, activity := responseJSONText(m.buf); activity {
+		m.chars = chars
+		m.report()
+		return
+	}
+	// The body is real server output even before it parses (or if it is an
+	// error object): report that the response started, with the count so far.
+	if !m.started {
+		m.report()
+	}
+}
+
+// responseJSONText extracts answer text from a chat/completions payload.
+// Streaming deltas, non-streaming messages and legacy completion text are
+// supported. Rewrite preludes live only in reasoning_content and are ignored.
+func responseJSONText(raw []byte) (chars int, activity bool) {
+	var payload struct {
+		Choices []struct {
+			Delta struct {
+				Content   string            `json:"content"`
+				ToolCalls []json.RawMessage `json:"tool_calls"`
+			} `json:"delta"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Text string `json:"text"`
+		} `json:"choices"`
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return 0, false
+	}
+	for _, choice := range payload.Choices {
+		text := choice.Delta.Content
+		if text == "" {
+			text = choice.Message.Content
+		}
+		if text == "" {
+			text = choice.Text
+		}
+		if text != "" {
+			chars += utf8.RuneCountInString(text)
+			activity = true
+		}
+		if len(choice.Delta.ToolCalls) > 0 {
+			activity = true
+		}
+	}
+	if msg := errorMessage(payload.Error); msg != "" {
+		chars += utf8.RuneCountInString(msg)
+		activity = true
+	}
+	return chars, activity
+}
+
+func errorMessage(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var obj struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return obj.Message
+	}
+	return ""
+}
+
 // requestLifecycle reports the main stages of each POST under /v1: receipt
 // with a preview and the destination (rewrite or remote model), "Still
-// waiting..." ticks until the first response byte, and "Received response".
-// GETs (the cached /v1/models included) are not reported.
-func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) http.Handler {
+// waiting..." ticks until the real response starts, and a live
+// "Received response: [N chars]" counter. The daemon's local rewrite prelude
+// is not the response, so it never starts the counter. GETs (the cached
+// /v1/models included) are not reported here.
+func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.ContentLength > maxTeeBody {
 			next.ServeHTTP(w, r)
@@ -137,13 +432,11 @@ func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) htt
 		if text := extractPromptPreview(body); text != "" {
 			preview = previewOf(text)
 		}
-		say(fmt.Sprintf("Request received: %q. Sending to %s", preview, destination))
+		sink.Line(fmt.Sprintf("Request received: %q. Sending to %s", preview, destination))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 
 		start := time.Now()
-		var reportOnce sync.Once
-		received := func() { reportOnce.Do(func() { say("Received response") }) }
 		firstResp := make(chan struct{})
 		done := make(chan struct{})
 		go func() {
@@ -156,39 +449,33 @@ func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) htt
 				case <-firstResp:
 					return
 				case <-ticker.C:
-					say(fmt.Sprintf("Still waiting... %ds", int(time.Since(start).Seconds())))
+					sink.Line(fmt.Sprintf("Still waiting... %ds", int(time.Since(start).Seconds())))
 				}
 			}
 		}()
-		lw := &firstWriteWriter{ResponseWriter: w, onFirst: func() {
-			select {
-			case <-firstResp:
-			default:
-				close(firstResp)
-			}
-			received()
+		var firstOnce sync.Once
+		meter := &responseMeter{sink: sink, onStart: func() {
+			firstOnce.Do(func() { close(firstResp) })
 		}}
+		lw := &firstWriteWriter{ResponseWriter: w, meter: meter}
 		go lw.keepAliveWatchdog(done)
 		next.ServeHTTP(lw, r)
+		meter.Finish()
 		lw.mu.Lock()
 		lw.finished = true
 		lw.mu.Unlock()
 		close(done)
-		received() // a bodyless response (e.g. 204) still reports the stage
 	})
 }
 
-// firstWriteWriter fires onFirst when the first response body byte is
-// written — headers alone do not count, so a slow non-streaming completion is
-// reported when its content actually arrives. It also tracks the response's
-// content type and last-write time so the keep-alive watchdog can inject an
-// SSE comment when a stream goes silent; all writes and injections are
-// serialized by mu.
+// firstWriteWriter forwards each write immediately and feeds the response
+// meter afterwards; it also tracks the response's content type and last-write
+// time so the keep-alive watchdog can inject an SSE comment when a stream
+// goes silent. All writes and injections are serialized by mu.
 type firstWriteWriter struct {
 	http.ResponseWriter
-	onFirst     func()
+	meter       *responseMeter
 	mu          sync.Mutex
-	wrote       bool
 	headersSent bool
 	sse         bool
 	last        time.Time
@@ -206,14 +493,15 @@ func (w *firstWriteWriter) mark() {
 }
 
 func (w *firstWriteWriter) Write(p []byte) (int, error) {
-	if !w.wrote {
-		w.wrote = true
-		w.onFirst()
-	}
 	w.mu.Lock()
+	// Forward first: the client must never wait on lifecycle accounting.
 	n, err := w.ResponseWriter.Write(p)
 	w.mark()
+	sse := w.sse
 	w.mu.Unlock()
+	if n > 0 && w.meter != nil {
+		w.meter.Observe(p[:n], sse)
+	}
 	return n, err
 }
 
@@ -238,8 +526,9 @@ func (w *firstWriteWriter) Flush() {
 }
 
 // keepAliveWatchdog injects SSE comment lines while the stream is quiet. It
-// never touches onFirst: "Received response" stays the daemon's first byte,
-// not a heartbeat. Injection stops once the handler chain has returned.
+// never touches the response meter: "Received response" stays the model's
+// first real answer byte, not a heartbeat. Injection stops once the handler
+// chain has returned.
 func (w *firstWriteWriter) keepAliveWatchdog(done <-chan struct{}) {
 	ticker := time.NewTicker(sseKeepAliveCheck)
 	defer ticker.Stop()
