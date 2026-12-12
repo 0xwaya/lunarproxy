@@ -44,6 +44,17 @@ func cmdStart(args []string) error {
 
 	zkAddr := fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort())
 
+	// The models cache is accessed from process start, not from the first
+	// client request: load the persisted snapshot (served even while the
+	// daemon warms) and begin fetching in the background. The daemon may not
+	// be up yet — shadenet admission and the companion's startup take a
+	// while — so a failed attempt retries every 30s until the cache holds a
+	// fresh list; by the time the API binds, /v1/models already answers
+	// from cache.
+	mc := &modelCache{zkURL: "http://" + zkAddr, path: modelsCachePath()}
+	mc.loadPersisted()
+	mc.kick()
+
 	// The shutdown handler goes in FIRST: Ctrl-C at any phase — proxy
 	// bootstrap, daemon readiness, setup prompts, the supervision loop —
 	// must stop the children, not orphan them.
@@ -153,7 +164,7 @@ func cmdStart(args []string) error {
 	}
 
 	// 4. lunarproxy's own OpenAI-compatible API.
-	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey)
+	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc)
 	if err != nil {
 		stopAll(zkChild, transportChild)
 		return err
@@ -175,7 +186,7 @@ func cmdStart(args []string) error {
 				case err := <-zkChild.Done:
 					if err != nil && restarts["zkapi"] < 8 {
 						restarts["zkapi"]++
-						fmt.Printf("lunarproxy: zkapi daemon exited (%v); restarting (%d/8)\n", err, restarts["zkapi"])
+						fmt.Printf("lunarproxy: zkapi daemon exited (%v); restarting (%d/8)%s\n", err, restarts["zkapi"], tailNote(zkChild.tail.snapshot()))
 						time.Sleep(time.Duration(restarts["zkapi"]) * time.Second)
 						if zkChild, err = startChild("zkapi", zkChild.cmd.Args, env, ""); err != nil {
 							return fmt.Errorf("zkapi restart failed: %w", err)
@@ -193,7 +204,7 @@ func cmdStart(args []string) error {
 				case err := <-transportChild.Done:
 					if err != nil && restarts["shadenet"] < 8 {
 						restarts["shadenet"]++
-						fmt.Printf("lunarproxy: shadenet proxy exited (%v); restarting (%d/8)\n", err, restarts["shadenet"])
+						fmt.Printf("lunarproxy: shadenet proxy exited (%v); restarting (%d/8)%s\n", err, restarts["shadenet"], tailNote(transportChild.tail.snapshot()))
 						time.Sleep(time.Duration(restarts["shadenet"]) * time.Second)
 						if transportChild, err = startChild("shadenet", transportChild.cmd.Args, env, ""); err != nil {
 							return fmt.Errorf("shadenet restart failed: %w", err)

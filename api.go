@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,8 +18,10 @@ import (
 
 // serveAPI runs lunarproxy's OpenAI-compatible API: everything under /v1 is
 // reverse-proxied to the zkapi daemon (streaming preserved); /healthz reports
-// component state. It blocks until the returned stop function is called.
-func serveAPI(listen, zkAddr, apiKey string) (func(), error) {
+// component state. The models cache is owned by the caller (cmdStart warms it
+// from process start); serveAPI only registers its route. It returns a stop
+// function that shuts the listener down.
+func serveAPI(listen, zkAddr, apiKey string, mc *modelCache) (func(), error) {
 	target, err := url.Parse("http://" + zkAddr)
 	if err != nil {
 		return nil, err
@@ -35,11 +39,10 @@ func serveAPI(listen, zkAddr, apiKey string) (func(), error) {
 		},
 	}
 	mux := http.NewServeMux()
-	// /v1/models is served stale-while-revalidate from a cache warmed at
-	// startup: the daemon's own list fetch runs through the transport tunnel
-	// and can take tens of seconds — too slow, and too fragile, to sit in
-	// front of a client's first call. Everything else under /v1 is proxied.
-	mc := &modelCache{zkURL: target.String()}
+	// /v1/models is served stale-while-revalidate from the caller's cache:
+	// the daemon's own list fetch runs through the transport tunnel and can
+	// take tens of seconds — too slow, and too fragile, to sit in front of a
+	// client's first call. Everything else under /v1 is proxied.
 	mux.Handle("/v1/models", withAuth(mc.handler(rp), apiKey))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -73,7 +76,6 @@ func serveAPI(listen, zkAddr, apiKey string) (func(), error) {
 		return nil, fmt.Errorf("listen on %s: %w", listen, err)
 	}
 	go func() { _ = server.Serve(listener) }()
-	mc.kick() // warm the models cache; the daemon is ready by the time serveAPI runs
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -101,7 +103,18 @@ const (
 	modelFetchTimeout = 5 * time.Minute
 	// modelMaxBytes caps a cached body; the real list is tens of KB.
 	modelMaxBytes = 16 << 20
+	// modelColdRetry is how long a failed or stale refresh waits before
+	// trying again while the cache is empty or past its TTL (the daemon's
+	// companion may still be starting; without this every client punches the
+	// daemon itself).
+	modelColdRetry = 30 * time.Second
 )
+
+// modelsCachePath is where the persisted /v1/models snapshot lives: next to
+// lunarproxy's config file.
+func modelsCachePath() string {
+	return filepath.Join(filepath.Dir(defaultConfigPath()), "models-cache.json")
+}
 
 // modelCache serves /v1/models stale-while-revalidate: clients get the last
 // good body immediately, a background refresh keeps it current, and the very
@@ -111,6 +124,7 @@ const (
 // again (including while the daemon restarts).
 type modelCache struct {
 	zkURL string // the daemon's base URL, e.g. http://127.0.0.1:8787
+	path  string // persisted snapshot location ("" disables persistence)
 
 	mu        sync.Mutex
 	body      []byte
@@ -132,8 +146,9 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 		mc.mu.Unlock()
 		if body == nil {
 			// Cold cache: fetch synchronously so this client still gets the
-			// real list, then cache it for everyone else.
-			b, ct, err := mc.fetch(r.Context())
+			// real answer — a non-200 passes through verbatim (the daemon's
+			// own error body beats a rewritten one), a 200 is cached.
+			f, err := mc.fetch(r.Context())
 			if err != nil {
 				if verbose {
 					fmt.Println("lunarproxy: /v1/models cold fetch failed:", err)
@@ -141,10 +156,17 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 				upstreamError(w, err.Error())
 				return
 			}
-			body, ctype = b, ct
+			if f.status != http.StatusOK {
+				w.Header().Set("Content-Type", f.ctype)
+				w.WriteHeader(f.status)
+				_, _ = w.Write(f.body)
+				return
+			}
+			body, ctype = f.body, f.ctype
 			mc.mu.Lock()
 			mc.body, mc.ctype, mc.fetchedAt = body, ctype, time.Now()
 			mc.mu.Unlock()
+			mc.persist(body)
 		} else if time.Since(at) >= modelCacheTTL {
 			mc.kick()
 		}
@@ -160,44 +182,100 @@ func (mc *modelCache) kick() {
 	}
 	go func() {
 		defer atomic.StoreInt32(&mc.fetching, 0)
-		body, ctype, err := mc.fetch(context.Background())
+		f, err := mc.fetch(context.Background())
 		if err != nil {
 			if verbose {
 				fmt.Println("lunarproxy: /v1/models refresh failed:", err)
 			}
-			return
+		} else if f.status != http.StatusOK {
+			if verbose {
+				fmt.Printf("lunarproxy: /v1/models refresh got HTTP %d\n", f.status)
+			}
+		} else {
+			mc.mu.Lock()
+			mc.body, mc.ctype, mc.fetchedAt = f.body, f.ctype, time.Now()
+			mc.mu.Unlock()
+			mc.persist(f.body)
 		}
+		// Keep trying while the cache is empty or its body has outlived the
+		// TTL: the daemon (and its companion) may still be starting, and one
+		// local GET per 30s is cheaper than every client punching a
+		// not-yet-ready daemon — and cheaper than leaving a stale persisted
+		// snapshot unrefreshed. A fresh, warm cache stops the loop; the TTL
+		// kick on the next GET covers it from then on.
 		mc.mu.Lock()
-		mc.body, mc.ctype, mc.fetchedAt = body, ctype, time.Now()
+		stale := mc.body == nil || time.Since(mc.fetchedAt) >= modelCacheTTL
 		mc.mu.Unlock()
+		if stale {
+			time.AfterFunc(modelColdRetry, mc.kick)
+		}
 	}()
 }
 
+// modelsFetch is one answer from the daemon: a non-200 is an answer, not an
+// error — the cold path passes its status and body through verbatim.
+type modelsFetch struct {
+	status int
+	ctype  string
+	body   []byte
+}
+
 // fetch reads the daemon's model list, bounded by ctx and modelFetchTimeout.
-func (mc *modelCache) fetch(ctx context.Context) ([]byte, string, error) {
+func (mc *modelCache) fetch(ctx context.Context) (modelsFetch, error) {
 	ctx, cancel := context.WithTimeout(ctx, modelFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mc.zkURL+"/v1/models", nil)
 	if err != nil {
-		return nil, "", err
+		return modelsFetch{}, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, "", err
+		return modelsFetch{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("daemon returned %s", resp.Status)
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, modelMaxBytes))
 	if err != nil {
-		return nil, "", err
+		return modelsFetch{}, err
 	}
 	ctype := resp.Header.Get("Content-Type")
 	if ctype == "" {
 		ctype = "application/json"
 	}
-	return body, ctype, nil
+	return modelsFetch{status: resp.StatusCode, ctype: ctype, body: body}, nil
+}
+
+// persist writes the cache body to disk atomically, so a lunarproxy restart
+// still serves the last known list immediately while the daemon warms up.
+func (mc *modelCache) persist(body []byte) {
+	if mc.path == "" {
+		return
+	}
+	tmp := mc.path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		if verbose {
+			fmt.Println("lunarproxy: /v1/models cache write failed:", err)
+		}
+		return
+	}
+	if err := os.Rename(tmp, mc.path); err != nil && verbose {
+		fmt.Println("lunarproxy: /v1/models cache rename failed:", err)
+	}
+}
+
+// loadPersisted seeds the cache from disk; a missing or empty file simply
+// means a cold start. fetchedAt stays zero, so the first serve kicks a
+// background refresh of the persisted snapshot.
+func (mc *modelCache) loadPersisted() {
+	if mc.path == "" {
+		return
+	}
+	body, err := os.ReadFile(mc.path)
+	if err != nil || len(body) == 0 {
+		return
+	}
+	mc.mu.Lock()
+	mc.body, mc.ctype, mc.fetchedAt = body, "application/json", time.Time{}
+	mc.mu.Unlock()
 }
 
 func withAuth(next http.Handler, apiKey string) http.Handler {

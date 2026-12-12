@@ -92,6 +92,32 @@ type supervisedChild struct {
 	Lines  chan string
 	Done   chan error
 	killed bool
+	tail   *lineTail // recent output, for crash context in the supervisor
+}
+
+// lineTail keeps the most recent n lines of a child's output — fed straight
+// from the scanner, so it works even when nobody drains the Lines channel.
+type lineTail struct {
+	mu    sync.Mutex
+	lines []string
+	n     int
+}
+
+func newLineTail(n int) *lineTail { return &lineTail{n: n} }
+
+func (lt *lineTail) add(line string) {
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	lt.lines = append(lt.lines, line)
+	if len(lt.lines) > lt.n {
+		lt.lines = lt.lines[len(lt.lines)-lt.n:]
+	}
+}
+
+func (lt *lineTail) snapshot() []string {
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	return append([]string(nil), lt.lines...)
 }
 
 func startChild(name string, argv []string, env []string, cwd string) (*supervisedChild, error) {
@@ -119,7 +145,7 @@ func startChild(name string, argv []string, env []string, cwd string) (*supervis
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
-	child := &supervisedChild{name: name, cmd: cmd, Lines: make(chan string, 128), Done: make(chan error, 1)}
+	child := &supervisedChild{name: name, cmd: cmd, Lines: make(chan string, 128), Done: make(chan error, 1), tail: newLineTail(6)}
 	go func() {
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -130,6 +156,7 @@ func startChild(name string, argv []string, env []string, cwd string) (*supervis
 				scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 				for scanner.Scan() {
 					line := scanner.Text()
+					child.tail.add(line)
 					if verbose {
 						fmt.Println(line)
 					}
