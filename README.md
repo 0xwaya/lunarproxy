@@ -188,7 +188,17 @@ Received response
   lunarproxy's loopback passthrough (it hands the daemon that address as
   `--rewriter-url`), so the rewrite stage is reported too:
   `Rewrote: "Provide information about dogs ... [214 chars]". Sending to
-  remote model`. The real rewriter still does all the work and responses
-  are forwarded byte-for-byte; the first line then reads
-  `... Sending to rewrite`.
+  remote model`. The first line then reads `... Sending to rewrite`.
+- The passthrough is transparent: it resolves the configured rewriter URL to
+  its chat-completions endpoint with exactly the daemon's rules (a URL with
+  no path gains `/v1`, a full `/chat/completions` URL is used as-is), calls
+  it directly — no environment proxies, no redirects, same timeouts as the
+  daemon's own rewriter transport — and forwards the response with framing
+  and hop-by-hop headers stripped so nothing is corrupted in transit. The
+  `Rewrote:` preview unwraps the rewriter's `{"texts":[…]}` response
+  contract. Rewrite-call failures are reported (`Rewrite call failed: …`)
+  and the error passed through.
+- With no rewriter configured, startup passes `--clear-rewriter` to the
+  daemon profile so a stale rewriter address (e.g. a passthrough port from a
+  previous run, which is dead) can never linger and break requests.
 - `GET /v1/models` (served from cache) is not reported.

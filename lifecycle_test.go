@@ -169,7 +169,24 @@ func TestRequestLifecycleStages(t *testing.T) {
 	}
 }
 
+func TestRewriterEndpoint(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"http://127.0.0.1:8012", "http://127.0.0.1:8012/v1/chat/completions"},
+		{"http://127.0.0.1:8012/", "http://127.0.0.1:8012/v1/chat/completions"},
+		{"http://127.0.0.1:8012/v1", "http://127.0.0.1:8012/v1/chat/completions"},
+		{"http://127.0.0.1:8012/v1/chat/completions", "http://127.0.0.1:8012/v1/chat/completions"},
+		{"http://127.0.0.1:8012/api/v1/", "http://127.0.0.1:8012/api/v1/chat/completions"},
+	}
+	for _, c := range cases {
+		if got := rewriterEndpoint(c.in); got != c.want {
+			t.Errorf("rewriterEndpoint(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 func TestRewriterProxyLogsAndForwards(t *testing.T) {
+	// The stub stands in for a local model server: it serves the /v1 endpoint
+	// and answers with the rewriter's {"texts":[...]} contract.
 	var gotPath, gotAuth string
 	var gotBody []byte
 	real := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,44 +194,51 @@ func TestRewriterProxyLogsAndForwards(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		gotBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Provide information about dogs."}}]}`))
+		w.Header().Set("X-Server", "stub")
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"texts\":[\"Provide information about dogs.\"]}"}, "finish_reason":"stop"}]}`))
 	}))
 	defer real.Close()
 
-	caps := &lineCapture{}
-	// Pass a full endpoint URL: the suffix must be stripped so the daemon's
-	// own /chat/completions append lands on the same place.
-	rpw, err := newRewriterProxy(real.URL+"/chat/completions", caps.say)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rpw.Close()
-
-	req, _ := http.NewRequest(http.MethodPost, "http://"+rpw.Addr()+"/chat/completions",
-		strings.NewReader(`{"messages":[{"role":"user","content":"dogs"}]}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer tok")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 || !strings.Contains(string(respBody), "Provide information about dogs.") {
-		t.Fatalf("response not forwarded verbatim: %d %s", resp.StatusCode, respBody)
-	}
-	if gotPath != "/chat/completions" {
-		t.Errorf("forwarded path = %q", gotPath)
-	}
-	if gotAuth != "Bearer tok" {
-		t.Errorf("authorization not forwarded: %q", gotAuth)
-	}
-	if !bytes.Contains(gotBody, []byte(`"content":"dogs"`)) {
-		t.Errorf("body not forwarded: %s", gotBody)
-	}
-	want := `Rewrote: "Provide information about dogs. [31 chars]". Sending to remote model`
-	if lines := caps.snapshot(); len(lines) != 1 || lines[0] != want {
-		t.Errorf("stage lines = %q, want [%q]", caps.snapshot(), want)
+	// Every configured-URL shape must land on the same real endpoint: the
+	// daemon resolves the passthrough address (no path) to /v1/chat/completions
+	// and posts there, and the passthrough forwards to the endpoint resolved
+	// from the configured URL — never a doubled /v1/v1 path.
+	for _, raw := range []string{real.URL, real.URL + "/v1", real.URL + "/v1/chat/completions"} {
+		caps := &lineCapture{}
+		rpw, err := newRewriterProxy(raw, caps.say)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, "http://"+rpw.Addr()+"/v1/chat/completions",
+			strings.NewReader(`{"messages":[{"role":"user","content":"dogs"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(respBody), "Provide information about dogs.") {
+			t.Fatalf("%s: response not forwarded verbatim: %d %s", raw, resp.StatusCode, respBody)
+		}
+		if resp.Header.Get("X-Server") != "stub" {
+			t.Errorf("%s: ordinary response headers not forwarded", raw)
+		}
+		if gotPath != "/v1/chat/completions" {
+			t.Errorf("%s: forwarded path = %q, want /v1/chat/completions (no doubled /v1)", raw, gotPath)
+		}
+		if gotAuth != "Bearer tok" {
+			t.Errorf("%s: authorization not forwarded: %q", raw, gotAuth)
+		}
+		if !bytes.Contains(gotBody, []byte(`"content":"dogs"`)) {
+			t.Errorf("%s: body not forwarded: %s", raw, gotBody)
+		}
+		want := `Rewrote: "Provide information about dogs. [31 chars]". Sending to remote model`
+		if lines := caps.snapshot(); len(lines) != 1 || lines[0] != want {
+			t.Errorf("%s: stage lines = %q, want [%q]", raw, caps.snapshot(), want)
+		}
+		rpw.Close()
 	}
 
 	// A failing rewriter is reported and its status passed through.
@@ -228,7 +252,7 @@ func TestRewriterProxyLogsAndForwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rpw2.Close()
-	resp2, err := http.Post("http://"+rpw2.Addr()+"/chat/completions", "application/json", strings.NewReader(`{}`))
+	resp2, err := http.Post("http://"+rpw2.Addr()+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,5 +262,26 @@ func TestRewriterProxyLogsAndForwards(t *testing.T) {
 	}
 	if lines := caps2.snapshot(); len(lines) != 1 || lines[0] != "Rewrite call failed: HTTP 500" {
 		t.Errorf("failure lines = %q", caps2.snapshot())
+	}
+}
+
+func TestServeRewriterPassthrough(t *testing.T) {
+	// Unconfigured: any stale rewriter setting (e.g. a dead passthrough
+	// address from a previous run) must be cleared from the daemon profile.
+	args, has, err := serveRewriterPassthrough(&Config{}, []string{"--relay-url="})
+	if err != nil || has {
+		t.Fatalf("unconfigured: err=%v has=%v", err, has)
+	}
+	if len(args) != 2 || args[0] != "--relay-url=" || args[1] != "--clear-rewriter" {
+		t.Fatalf("unconfigured args = %q", args)
+	}
+	// Configured: the daemon is handed the passthrough address plus model.
+	args, has, err = serveRewriterPassthrough(&Config{RewriterURL: "http://127.0.0.1:1", RewriterModel: "m"}, []string{"--relay-url="})
+	if err != nil || !has {
+		t.Fatalf("configured: err=%v has=%v", err, has)
+	}
+	if len(args) != 5 || args[1] != "--rewriter-url" || !strings.HasPrefix(args[2], "http://127.0.0.1:") ||
+		args[3] != "--rewriter-model" || args[4] != "m" {
+		t.Fatalf("configured args = %q", args)
 	}
 }

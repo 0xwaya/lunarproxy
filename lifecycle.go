@@ -8,11 +8,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -184,24 +186,76 @@ func (w *firstWriteWriter) Write(p []byte) (int, error) {
 // observable for the stage report while the real rewriter still does all the
 // work; responses are forwarded byte-for-byte.
 type rewriterProxy struct {
-	target string
-	say    func(string)
-	ln     net.Listener
+	endpoint string // the real rewriter's chat-completions endpoint
+	say      func(string)
+	ln       net.Listener
+	client   *http.Client
 }
 
-// newRewriterProxy starts the passthrough on a free loopback port. The target
-// may be a base URL or a full /chat/completions endpoint; both end up
-// forwarding to the same place once the daemon appends its own path.
-func newRewriterProxy(target string, say func(string)) (*rewriterProxy, error) {
+// rewriterEndpoint resolves a configured rewriter URL to its chat-completions
+// endpoint using exactly the rules the zkapi daemon's rewriter applies, so
+// the passthrough forwards to the same place the daemon would have called
+// directly: a URL already ending in /chat/completions is used as-is, a URL
+// without a path gains /v1 (http://host:8012 -> http://host:8012/v1/
+// chat/completions), and a URL with any other path keeps it.
+func rewriterEndpoint(rawURL string) string {
+	endpoint := strings.TrimRight(rawURL, "/")
+	if !strings.HasSuffix(endpoint, "/chat/completions") {
+		u, _ := url.Parse(endpoint)
+		if u.Path == "" {
+			endpoint += "/v1"
+		}
+		endpoint += "/chat/completions"
+	}
+	return endpoint
+}
+
+// newRewriterProxy starts the passthrough on a free loopback port. The daemon
+// is handed this address (no path) and calls /v1/chat/completions on it; the
+// passthrough forwards to the endpoint resolved from the configured URL.
+func newRewriterProxy(rawURL string, say func(string)) (*rewriterProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	target = strings.TrimRight(strings.TrimRight(target, "/"), "/")
-	target = strings.TrimSuffix(target, "/chat/completions")
-	rp := &rewriterProxy{target: target, say: say, ln: ln}
+	rp := &rewriterProxy{endpoint: rewriterEndpoint(rawURL), say: say, ln: ln, client: directRewriterClient()}
 	go func() { _ = http.Serve(ln, rp) }()
 	return rp, nil
+}
+
+// directRewriterClient mirrors the daemon's own rewriter transport: direct,
+// cookie-free, environment-proxy-free, no redirects, same timeouts. The
+// passthrough must not add proxy handling the daemon deliberately excludes
+// (http.DefaultClient would honour HTTP_PROXY/ALL_PROXY from lunarproxy's
+// environment and could not reach a loopback rewriter through it).
+func directRewriterClient() *http.Client {
+	tr := &http.Transport{
+		Proxy:                  nil,
+		DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  90 * time.Second,
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// forwardSkipHeaders are response headers the passthrough must not copy:
+// hop-by-hop headers plus the framing headers Go's server manages itself.
+// Copying upstream Transfer-Encoding or Content-Length (or a gzip
+// Content-Encoding whose body the transport already decoded) can corrupt the
+// response the daemon then has to parse.
+var forwardSkipHeaders = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+	"Content-Length":      true,
 }
 
 // Addr is the loopback address the daemon should call for rewrites.
@@ -216,7 +270,7 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rewriter proxy: read body: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	up, err := http.NewRequestWithContext(r.Context(), r.Method, rp.target+r.URL.Path, bytes.NewReader(body))
+	up, err := http.NewRequestWithContext(r.Context(), r.Method, rp.endpoint, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)
 		return
@@ -225,7 +279,7 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		up.Header.Set("Authorization", auth)
 	}
-	resp, err := http.DefaultClient.Do(up)
+	resp, err := rp.client.Do(up)
 	if err != nil {
 		rp.say(fmt.Sprintf("Rewrite call failed: %v", err))
 		http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)
@@ -243,18 +297,34 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rp.say(fmt.Sprintf("Rewrite call failed: HTTP %d", resp.StatusCode))
 	default:
 		if content := chatChoiceContent(respBody); content != "" {
-			rp.say(fmt.Sprintf("Rewrote: %q. Sending to remote model", previewOf(content)))
+			rp.say(fmt.Sprintf("Rewrote: %q. Sending to remote model", previewOf(rewriterContentPreview(content))))
 		} else {
 			rp.say("Rewrote: [response carried no content]. Sending to remote model")
 		}
 	}
 	for k, vs := range resp.Header {
+		if forwardSkipHeaders[k] {
+			continue
+		}
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
+}
+
+// rewriterContentPreview unwraps the rewriter's response contract — a JSON
+// {"texts":[...]} envelope inside the message content — so the stage line
+// shows the rewritten prompt rather than the envelope.
+func rewriterContentPreview(content string) string {
+	var t struct {
+		Texts []string `json:"texts"`
+	}
+	if json.Unmarshal([]byte(content), &t) == nil && len(t.Texts) > 0 {
+		return strings.Join(t.Texts, " ")
+	}
+	return content
 }
 
 // chatChoiceContent extracts the first choice's message content from a chat
@@ -281,7 +351,12 @@ var _ http.Handler = (*rewriterProxy)(nil)
 // the real endpoint. Returns whether a rewriter is configured.
 func serveRewriterPassthrough(cfg *Config, relayArgs []string) ([]string, bool, error) {
 	if cfg.RewriterURL == "" {
-		return relayArgs, false, nil
+		// Clear any rewriter setting left in the profile — notably a
+		// passthrough address from a previous lunarproxy run, which is dead
+		// now — so the daemon does not keep rewriting through it. An empty
+		// --rewriter-url is rejected by the daemon's config command;
+		// --clear-rewriter is the supported way to disable.
+		return append(relayArgs, "--clear-rewriter"), false, nil
 	}
 	rpw, err := newRewriterProxy(cfg.RewriterURL, say)
 	if err != nil {
