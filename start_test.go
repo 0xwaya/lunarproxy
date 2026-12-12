@@ -1,0 +1,45 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestWaitInferenceReadyWaitsForGate(t *testing.T) {
+	var ready atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-ZKAPI-Ready", strconv.FormatBool(ready.Load()))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		ready.Store(true)
+	}()
+	child := &supervisedChild{doneCh: make(chan struct{})}
+	start := time.Now()
+	if err := waitInferenceReady(child, strings.TrimPrefix(srv.URL, "http://")); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < 50*time.Millisecond {
+		t.Fatal("returned before the gate opened")
+	}
+}
+
+func TestWaitInferenceReadyAcceptsUngatedDaemon(t *testing.T) {
+	// A daemon without the gate header is an older build; preserve the
+	// previous port-open readiness behavior.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	child := &supervisedChild{doneCh: make(chan struct{})}
+	if err := waitInferenceReady(child, strings.TrimPrefix(srv.URL, "http://")); err != nil {
+		t.Fatal(err)
+	}
+}

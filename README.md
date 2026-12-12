@@ -257,3 +257,8 @@ processes:
   `/wallet/settle` proof. Recovery never issues a new lease, signs a new
   request, or spends; non-idempotent lease issuance is never blindly
   retried.
+- Lease-issuing routes are gated until funding/recovery completes. The
+  daemon reports its gate on `/healthz` (`X-ZKAPI-Ready`), and lunarproxy
+  waits for it before printing `daemon ready` or starting the public API, so
+  client retries cannot race recovery and time out behind it. During the
+  gate, direct daemon callers get a fast 503 with `Retry-After`.

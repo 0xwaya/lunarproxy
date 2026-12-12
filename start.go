@@ -428,7 +428,41 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 			if err != nil {
 				return err
 			}
-			return nil
+			return waitInferenceReady(child, zkAddr)
+		}
+	}
+}
+
+// waitInferenceReady waits for the daemon's startup gate to open. A daemon
+// that predates the gate has no X-ZKAPI-Ready header and is treated as ready
+// for compatibility. A gated daemon reports false until funding/recovery
+// has completed, so lunarproxy does not start its API (or print "daemon
+// ready") while client requests would only queue behind recovery.
+func waitInferenceReady(child *supervisedChild, zkAddr string) error {
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(15 * time.Minute)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if child.exited() {
+			return errors.New("zkapi exited during startup")
+		}
+		req, _ := http.NewRequest(http.MethodGet, "http://"+zkAddr+"/healthz", nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			ready := resp.Header.Get("X-ZKAPI-Ready")
+			resp.Body.Close()
+			if ready == "" || ready == "true" {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errors.New("zkapi did not become ready within 15m")
+		}
+		select {
+		case <-child.doneCh:
+			return errors.New("zkapi exited during startup")
+		case <-ticker.C:
 		}
 	}
 }
