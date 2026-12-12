@@ -21,6 +21,11 @@ func cmdStart(args []string) error {
 	if err != nil {
 		return err
 	}
+	instanceLock, err := acquireInstanceLock(cfg)
+	if err != nil {
+		return err
+	}
+	defer instanceLock.Close()
 	if len(args) > 0 {
 		return errors.New("start takes no arguments")
 	}
@@ -91,7 +96,9 @@ func cmdStart(args []string) error {
 				return fmt.Errorf("shadenet state not found at %s; run lunarproxy deposit shadenet first", configPath)
 			}
 			argv := []string{snBin, "--config", configPath, "proxy"}
-			transportChild, err = startChild("shadenet", argv, env, "")
+			pidfile := shadenetPIDFile(cfg)
+			_ = reapChildPIDFile(pidfile, snBin)
+			transportChild, err = startChildWithPIDFile("shadenet", argv, env, "", pidfile)
 			if err != nil {
 				return err
 			}
@@ -157,6 +164,7 @@ func cmdStart(args []string) error {
 	if tcpReachable(zkAddr) {
 		fmt.Printf("zkapi: reusing the running daemon at %s\n", zkAddr)
 	} else {
+		_ = reapChildPIDFile(zkapiPIDFile(cfg), bin)
 		zkChild, err = startZKAPIDaemon(bin, cfg, env, zkAddr)
 		if err != nil {
 			stopAll(nil, transportChild)
@@ -173,53 +181,100 @@ func cmdStart(args []string) error {
 	registerAPIStop(stopAPI)
 	fmt.Printf("lunarproxy: OpenAI-compatible API on http://%s/v1 (Ctrl-C stops everything; a second Ctrl-C force-quits)\n", cfg.Listen)
 
-	// 5. Supervise until interrupted. A crashed child restarts up to three
-	// times with a short backoff; then lunarproxy exits fail-closed. The
-	// signal handler (installed above) terminates the process directly.
-	restarts := map[string]int{}
-	ticker := time.NewTicker(2 * time.Second)
+	// 5. Supervise until interrupted. A crashed child is reaped as a process
+	// group (so orphaned grandchildren cannot survive), then restarted with
+	// capped exponential backoff. The restart budget resets after a healthy
+	// run, so a transient crash does not consume it permanently.
+	var zArgs, sArgs []string
+	if zkChild != nil {
+		zArgs = zkChild.cmd.Args
+	}
+	if transportChild != nil {
+		sArgs = transportChild.cmd.Args
+	}
+	z := &supervisedState{name: "zkapi", child: zkChild, lastStart: time.Now(), lastArgs: zArgs}
+	s := &supervisedState{name: "shadenet", child: transportChild, lastStart: time.Now(), lastArgs: sArgs}
+	states := []*supervisedState{z, s}
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		select {
-		case <-ticker.C:
-			if zkChild != nil && !tcpReachable(zkAddr) {
+		<-ticker.C
+		for _, st := range states {
+			if st.child != nil {
 				select {
-				case err := <-zkChild.Done:
-					if err != nil && restarts["zkapi"] < 8 {
-						restarts["zkapi"]++
-						fmt.Printf("lunarproxy: zkapi daemon exited (%v); restarting (%d/8)%s\n", err, restarts["zkapi"], tailNote(zkChild.tail.snapshot()))
-						time.Sleep(time.Duration(restarts["zkapi"]) * time.Second)
-						if zkChild, err = startChild("zkapi", zkChild.cmd.Args, env, ""); err != nil {
-							return fmt.Errorf("zkapi restart failed: %w", err)
-						}
-						registerChild(zkChild)
-						continue
+				case <-st.child.doneCh:
+					exitErr := st.child.wait()
+					tail := st.child.tail.snapshot()
+					st.child.cleanup()
+					unregisterChild(st.child)
+					st.child = nil
+					if time.Since(st.lastStart) > 5*time.Minute {
+						st.restarts = 0
 					}
-					stopAll(zkChild, transportChild)
-					return fmt.Errorf("zkapi daemon exited; stopping (rerun lunarproxy start)")
+					if st.restarts >= 8 {
+						stopAll(z.child, s.child)
+						return fmt.Errorf("%s exited repeatedly; stopping (rerun lunarproxy start)%s", st.name, tailNote(tail))
+					}
+					st.restarts++
+					delay := restartDelay(st.restarts)
+					st.nextRestart = time.Now().Add(delay)
+					fmt.Printf("lunarproxy: %s exited (%v); restarting in %s (%d/8)%s\n", st.name, exitErr, delay, st.restarts, tailNote(tail))
 				default:
 				}
 			}
-			if transportChild != nil && !tcpReachable(cfg.ShadenetAddr) {
-				select {
-				case err := <-transportChild.Done:
-					if err != nil && restarts["shadenet"] < 8 {
-						restarts["shadenet"]++
-						fmt.Printf("lunarproxy: shadenet proxy exited (%v); restarting (%d/8)%s\n", err, restarts["shadenet"], tailNote(transportChild.tail.snapshot()))
-						time.Sleep(time.Duration(restarts["shadenet"]) * time.Second)
-						if transportChild, err = startChild("shadenet", transportChild.cmd.Args, env, ""); err != nil {
-							return fmt.Errorf("shadenet restart failed: %w", err)
-						}
-						registerChild(transportChild)
-						continue
-					}
-					stopAll(zkChild, transportChild)
-					return fmt.Errorf("shadenet proxy exited; stopping (rerun lunarproxy start)")
-				default:
+			if st.child == nil && !st.nextRestart.IsZero() && !time.Now().Before(st.nextRestart) {
+				st.nextRestart = time.Time{}
+				var next *supervisedChild
+				var err error
+				switch st.name {
+				case "zkapi":
+					pidfile := zkapiPIDFile(cfg)
+					_ = reapChildPIDFile(pidfile, bin)
+					next, err = startChildWithPIDFile("zkapi", z.lastArgs, env, "", pidfile)
+				case "shadenet":
+					pidfile := shadenetPIDFile(cfg)
+					_ = reapChildPIDFile(pidfile, s.lastArgs[0])
+					next, err = startChildWithPIDFile("shadenet", s.lastArgs, env, "", pidfile)
 				}
+				if err != nil {
+					st.nextRestart = time.Now().Add(restartDelay(st.restarts))
+					fmt.Printf("lunarproxy: %s restart failed: %v\n", st.name, err)
+					continue
+				}
+				st.child = next
+				st.lastStart = time.Now()
+				registerChild(next)
 			}
 		}
 	}
+}
+
+type supervisedState struct {
+	name        string
+	child       *supervisedChild
+	restarts    int
+	lastStart   time.Time
+	nextRestart time.Time
+	lastArgs    []string
+}
+
+func restartDelay(attempt int) time.Duration {
+	delay := time.Second
+	for i := 1; i < attempt && delay < 30*time.Second; i++ {
+		delay *= 2
+	}
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
+}
+
+func zkapiPIDFile(cfg *Config) string {
+	return childPIDPath("zkapi", fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort()))
+}
+
+func shadenetPIDFile(cfg *Config) string {
+	return childPIDPath("shadenet", cfg.ShadenetAddr)
 }
 
 // waitProxyReady waits until the spawned shadenet proxy can serve tunnels.
@@ -295,7 +350,7 @@ func rewriteNote(cfg *Config) string {
 func startZKAPIDaemon(bin string, cfg *Config, env []string, zkAddr string) (*supervisedChild, error) {
 	argv := []string{bin, "--config-dir", cfg.ZKAPIConfigDir, "serve"}
 	for attempt := 0; ; attempt++ {
-		child, err := startChild("zkapi", argv, env, "")
+		child, err := startChildWithPIDFile("zkapi", argv, env, "", zkapiPIDFile(cfg))
 		if err != nil {
 			return nil, err
 		}
@@ -314,9 +369,10 @@ func startZKAPIDaemon(bin string, cfg *Config, env []string, zkAddr string) (*su
 		}
 		// The daemon process is gone (waitReadyLines saw its exit); give any
 		// lingering process-group member (a companion) a moment to notice
-		// the group SIGINT. Note child.Done was consumed by waitReadyLines.
+		// the group SIGINT, then sweep the group and pidfile.
 		child.signal(syscall.SIGINT)
 		time.Sleep(500 * time.Millisecond)
+		child.cleanup()
 		if errors.Is(err, errSetupNeeded) {
 			if attempt == 0 && stdinIsTTY() {
 				fmt.Println("lunarproxy: the zkapi profile needs interactive setup; running it (answer the prompts)")
@@ -355,8 +411,8 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 			if _, update := scanFundingLine(line, info, ready); update {
 				printDepositBanner("zkapi", *info)
 			}
-		case err := <-child.Done:
-			child.Done = nil
+		case <-child.doneCh:
+			err := child.wait()
 			drainLines("zkapi", child, info, ready)
 			if err != nil {
 				if setupNeeded {
@@ -379,24 +435,32 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 
 func stopAll(children ...*supervisedChild) {
 	for _, c := range children {
-		if c == nil {
-			continue
+		if c != nil {
+			c.signal(syscall.SIGINT)
 		}
-		c.signal(syscall.SIGINT)
 	}
-	deadline := time.After(12 * time.Second)
+	deadline := time.Now().Add(12 * time.Second)
 	for _, c := range children {
 		if c == nil {
 			continue
 		}
-		select {
-		case <-c.Done:
-			// The child exited, but sweep its group anyway: helpers that
-			// inherited SIGINT=ignore (bash background jobs) would survive.
-			c.signal(syscall.SIGKILL)
-		case <-deadline:
-			c.signal(syscall.SIGKILL)
+		remaining := time.Until(deadline)
+		if remaining < 0 {
+			remaining = 0
 		}
+		select {
+		case <-c.doneCh:
+		case <-time.After(remaining):
+			c.signal(syscall.SIGKILL)
+			select {
+			case <-c.doneCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		// Sweep the group even after a clean exit: a grandchild that
+		// inherited SIGINT=ignore (or escaped the daemon's own cleanup) must
+		// not survive into the next run.
+		c.cleanup()
 	}
 }
 

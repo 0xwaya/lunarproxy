@@ -440,8 +440,10 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 		firstResp := make(chan struct{})
 		done := make(chan struct{})
 		defer close(done)
+		tickerReady := make(chan struct{})
 		go func() {
 			ticker := time.NewTicker(stillWaitingAfter)
+			close(tickerReady)
 			defer ticker.Stop()
 			for {
 				select {
@@ -454,6 +456,7 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 				}
 			}
 		}()
+		<-tickerReady
 		var firstOnce sync.Once
 		meter := &responseMeter{sink: sink, onStart: func() {
 			firstOnce.Do(func() { close(firstResp) })

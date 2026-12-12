@@ -87,12 +87,17 @@ func envOverride(env []string, key, value string) []string {
 // a managed grandchild (e.g. the wallet companion) can inherit the write ends
 // and hold them open for a long time.
 type supervisedChild struct {
-	name   string
-	cmd    *exec.Cmd
-	Lines  chan string
-	Done   chan error
-	killed bool
-	tail   *lineTail // recent output, for crash context in the supervisor
+	name    string
+	cmd     *exec.Cmd
+	Lines   chan string
+	Done    chan error    // one-shot exit notification (one consumer)
+	doneCh  chan struct{} // closed on exit (any number of waiters)
+	pidfile string
+	pgid    int
+	mu      sync.Mutex
+	exitErr error
+	killed  bool
+	tail    *lineTail // recent output, for crash context in the supervisor
 }
 
 // lineTail keeps the most recent n lines of a child's output — fed straight
@@ -121,12 +126,20 @@ func (lt *lineTail) snapshot() []string {
 }
 
 func startChild(name string, argv []string, env []string, cwd string) (*supervisedChild, error) {
+	return startChildWithPIDFile(name, argv, env, cwd, "")
+}
+
+// startChildWithPIDFile starts a child in its own process group, records its
+// identity for stale-process reaping, and arranges for the kernel to kill it
+// if lunarproxy dies without cleanup.
+func startChildWithPIDFile(name string, argv []string, env []string, cwd, pidfile string) (*supervisedChild, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setParentDeathSignal(cmd)
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -140,12 +153,22 @@ func startChild(name string, argv []string, env []string, cwd string) (*supervis
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	pgid := cmd.Process.Pid
+	if pidfile != "" {
+		if err := writeChildPIDFile(pidfile, cmd.Process.Pid, pgid, argv[0]); err != nil {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			return nil, fmt.Errorf("record %s pidfile: %w", name, err)
+		}
+	}
 	// The child holds its own copies of the write ends; drop ours so the
 	// readers see EOF when the child exits.
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
-	child := &supervisedChild{name: name, cmd: cmd, Lines: make(chan string, 128), Done: make(chan error, 1), tail: newLineTail(6)}
+	child := &supervisedChild{
+		name: name, cmd: cmd, Lines: make(chan string, 128), Done: make(chan error, 1),
+		doneCh: make(chan struct{}), pidfile: pidfile, pgid: pgid, tail: newLineTail(6),
+	}
 	go func() {
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -173,8 +196,46 @@ func startChild(name string, argv []string, env []string, cwd string) (*supervis
 	// Wait independently of the output drain: the exit must surface even if a
 	// grandchild keeps the pipes open. cmd.Wait cannot race the scanners —
 	// these are our own os.Pipe pairs, which Wait never closes.
-	go func() { child.Done <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		child.mu.Lock()
+		child.exitErr = err
+		child.mu.Unlock()
+		close(child.doneCh)
+		child.Done <- err
+	}()
 	return child, nil
+}
+
+// wait blocks until the child exits and returns its exit status.
+func (c *supervisedChild) wait() error {
+	<-c.doneCh
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exitErr
+}
+
+// exited reports whether the child has already exited.
+func (c *supervisedChild) exited() bool {
+	select {
+	case <-c.doneCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// cleanup kills any surviving process-group members (for example a wallet
+// companion orphaned by a crashing daemon) and removes the pidfile. The
+// child itself has normally already exited when this runs.
+func (c *supervisedChild) cleanup() {
+	if c == nil {
+		return
+	}
+	if c.pgid > 1 {
+		_ = syscall.Kill(-c.pgid, syscall.SIGKILL)
+	}
+	removeChildPIDFile(c.pidfile)
 }
 
 // tailNote renders the last few captured child lines as error context when a
@@ -205,12 +266,15 @@ func (c *supervisedChild) signal(sig syscall.Signal) {
 	if c.cmd.Process == nil {
 		return
 	}
+	c.mu.Lock()
 	if sig == syscall.SIGKILL {
 		if c.killed {
+			c.mu.Unlock()
 			return
 		}
 		c.killed = true
 	}
+	c.mu.Unlock()
 	_ = syscall.Kill(-c.cmd.Process.Pid, sig)
 }
 
@@ -251,6 +315,15 @@ func registerChild(c *supervisedChild) {
 	}
 	shutdownMu.Lock()
 	liveChildren[c] = struct{}{}
+	shutdownMu.Unlock()
+}
+
+func unregisterChild(c *supervisedChild) {
+	if c == nil {
+		return
+	}
+	shutdownMu.Lock()
+	delete(liveChildren, c)
 	shutdownMu.Unlock()
 }
 

@@ -228,3 +228,32 @@ content), and non-streaming JSON responses are never touched. The watchdog
 is stopped and joined from a defer: when a client disconnect makes the
 reverse proxy abort the response copy (`http.ErrAbortHandler`), the
 keep-alive can never be left writing to a torn-down `ResponseWriter`.
+
+## Process supervision and recovery
+
+lunarproxy treats its children as a supervised tree, not fire-and-forget
+processes:
+
+- Each managed child (shadenet, zkapi-clientd) runs in its own process group
+  and records an identity-checked pidfile under `~/.config/lunarproxy/run`.
+  A second lunarproxy for the same listen address is refused by an instance
+  lock, so two supervisors cannot fight over the same children.
+- On Linux, children get a parent-death signal, so a lunarproxy panic or
+  SIGKILL still takes them down. On the next start, stale pidfiles are
+  checked against host, executable and `/proc` start time before a surviving
+  child is terminated; an unrelated process is never signaled.
+- A child exit is detected directly (not by polling a port). Its whole
+  process group is swept, so a daemon's orphaned wallet companion cannot
+  linger, and the child restarts with capped exponential backoff (1s → 30s).
+  The restart budget resets after five healthy minutes.
+- The API listener stays up while a child restarts. Requests that arrive
+  during that window get lunarproxy's own 502 and an explicit
+  `No response: the zkapi daemon is unavailable` line; they are never
+  counted as model responses.
+- The daemon applies the same parent-death/pidfile discipline to
+  `zkapi-walletd`. Its startup funding checks retry transient RPC/companion
+  failures with backoff instead of exiting, and an interrupted lease left by
+  a killed process is recovered through the companion's journaled
+  `/wallet/settle` proof. Recovery never issues a new lease, signs a new
+  request, or spends; non-idempotent lease issuance is never blindly
+  retried.

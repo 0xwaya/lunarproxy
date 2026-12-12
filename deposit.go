@@ -92,6 +92,7 @@ func runResumable(name string, argv []string, cfg *Config, timeout time.Duration
 	if err != nil {
 		return err
 	}
+	defer child.cleanup()
 	installSignalHandler(func(sig syscall.Signal) {
 		fmt.Printf("\nlunarproxy: stopping %s (%v)…\n", name, sig)
 		child.signal(syscall.SIGINT)
@@ -244,6 +245,7 @@ func runInteractive(bin string, args []string, env []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setParentDeathSignal(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
