@@ -439,6 +439,7 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 		start := time.Now()
 		firstResp := make(chan struct{})
 		done := make(chan struct{})
+		defer close(done)
 		go func() {
 			ticker := time.NewTicker(stillWaitingAfter)
 			defer ticker.Stop()
@@ -458,13 +459,28 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 			firstOnce.Do(func() { close(firstResp) })
 		}}
 		lw := &firstWriteWriter{ResponseWriter: w, meter: meter}
-		go lw.keepAliveWatchdog(done)
+
+		// The reverse proxy aborts a failed response copy with
+		// panic(http.ErrAbortHandler), which skips ordinary post-handler
+		// cleanup. Stop and join the keep-alive watchdog from a defer so it
+		// can never touch the ResponseWriter after net/http tears the
+		// connection down (which panics in net/http's chunk writer).
+		watchdogStop := make(chan struct{})
+		var watchdogWG sync.WaitGroup
+		watchdogWG.Add(1)
+		go func() {
+			defer watchdogWG.Done()
+			lw.keepAliveWatchdog(watchdogStop)
+		}()
+		defer func() {
+			lw.mu.Lock()
+			lw.finished = true
+			lw.mu.Unlock()
+			close(watchdogStop)
+			watchdogWG.Wait()
+			meter.Finish()
+		}()
 		next.ServeHTTP(lw, r)
-		meter.Finish()
-		lw.mu.Lock()
-		lw.finished = true
-		lw.mu.Unlock()
-		close(done)
 	})
 }
 
@@ -537,17 +553,33 @@ func (w *firstWriteWriter) keepAliveWatchdog(done <-chan struct{}) {
 		case <-done:
 			return
 		case <-ticker.C:
-			w.mu.Lock()
-			if !w.finished && w.headersSent && w.sse && time.Since(w.last) >= sseKeepAliveAfter {
-				_, _ = w.ResponseWriter.Write([]byte(sseKeepAliveComment))
-				if f, ok := w.ResponseWriter.(http.Flusher); ok {
-					f.Flush()
-				}
-				w.last = time.Now()
+			if !w.injectKeepAlive() {
+				return
 			}
-			w.mu.Unlock()
 		}
 	}
+}
+
+// injectKeepAlive writes one comment when a stream has gone quiet. It reports
+// false when the watchdog should stop. A dead response writer must never
+// crash the proxy, so an unexpected panic ends injection instead.
+func (w *firstWriteWriter) injectKeepAlive() (ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.finished || !w.headersSent || !w.sse || time.Since(w.last) < sseKeepAliveAfter {
+		return true
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	_, _ = w.ResponseWriter.Write([]byte(sseKeepAliveComment))
+	if f, isFlusher := w.ResponseWriter.(http.Flusher); isFlusher {
+		f.Flush()
+	}
+	w.last = time.Now()
+	return true
 }
 
 // rewriterProxy sits between the zkapi daemon and the real rewriter endpoint:

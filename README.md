@@ -224,4 +224,7 @@ rewrite notice. So whenever a streaming response goes quiet for 15 seconds,
 lunarproxy injects an SSE comment line (`: keep-alive`) — invisible to every
 SSE parser — which resets the client's silence timer. Injection never counts
 as `Received response` (that starts at the target's first real answer
-content), and non-streaming JSON responses are never touched.
+content), and non-streaming JSON responses are never touched. The watchdog
+is stopped and joined from a defer: when a client disconnect makes the
+reverse proxy abort the response copy (`http.ErrAbortHandler`), the
+keep-alive can never be left writing to a torn-down `ResponseWriter`.

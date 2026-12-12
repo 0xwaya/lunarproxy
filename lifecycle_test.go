@@ -495,6 +495,59 @@ func TestRequestLifecyclePreservesStreaming(t *testing.T) {
 	}
 }
 
+// panicAfterWriter counts writes and can outlive the handler that used it.
+type panicAfterWriter struct {
+	mu     sync.Mutex
+	header http.Header
+	writes int
+}
+
+func (w *panicAfterWriter) Header() http.Header { return w.header }
+func (w *panicAfterWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	w.mu.Unlock()
+	return len(p), nil
+}
+func (w *panicAfterWriter) WriteHeader(int) {}
+func (w *panicAfterWriter) Flush()          {}
+func (w *panicAfterWriter) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writes
+}
+
+func TestRequestLifecycleStopsKeepAliveOnPanic(t *testing.T) {
+	// The reverse proxy aborts a failed copy with panic(ErrAbortHandler).
+	// The keep-alive watchdog must be stopped and joined during unwinding,
+	// never left writing to a response after the handler has returned.
+	oldA, oldC := sseKeepAliveAfter, sseKeepAliveCheck
+	sseKeepAliveAfter, sseKeepAliveCheck = time.Millisecond, 2*time.Millisecond
+	defer func() { sseKeepAliveAfter, sseKeepAliveCheck = oldA, oldC }()
+
+	fw := &panicAfterWriter{header: make(http.Header)}
+	h := requestLifecycle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: prelude\n\n"))
+		panic(http.ErrAbortHandler)
+	}), false, lineSink(func(string) {}))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	func() {
+		defer func() { _ = recover() }()
+		h.ServeHTTP(fw, req)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	before := fw.count()
+	time.Sleep(20 * time.Millisecond)
+	if after := fw.count(); after != before {
+		t.Fatalf("watchdog wrote after the handler returned: %d -> %d", before, after)
+	}
+}
+
 func TestRequestLifecycleSSEKeepAlive(t *testing.T) {
 	// A silent stretch inside an SSE stream must not reach the client as
 	// silence: the watchdog injects comment lines (invisible to SSE parsers)
