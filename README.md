@@ -206,7 +206,9 @@ Received response: [342 chars]
   run). After a daemon restart the daemon re-normalizes earlier user turns to
   rebuild its transcript; the cache replays the exact earlier response, so
   history is not paraphrased differently. Cache hits are logged as
-  `Rewrote (cached): …`.
+  `Rewrote (cached): …`. A daemon-side transcript cache hit (no rewriter
+  HTTP call at all) is reported the same way, so `Sending to rewrite` is
+  never followed by silence.
 - The passthrough is transparent: it resolves the configured rewriter URL to
   its chat-completions endpoint with exactly the daemon's rules (a URL with
   no path gains `/v1`, a full `/chat/completions` URL is used as-is), calls

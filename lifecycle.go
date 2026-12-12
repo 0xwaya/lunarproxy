@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -39,6 +40,11 @@ var (
 )
 
 const sseKeepAliveComment = ": keep-alive\n\n"
+
+// rewriteCalls counts rewriter HTTP calls seen by the passthrough. A request
+// whose daemon-side transcript cache answers makes no such call; the prelude
+// it still emits is then reported as a cached rewrite.
+var rewriteCalls atomic.Int64
 
 // stageSink receives the console's stage output. Line prints a
 // newline-terminated stage; Live shows or replaces the current in-place line;
@@ -208,9 +214,11 @@ func contentText(raw json.RawMessage) string {
 // Target-model reasoning and tool-call text are real server output and count
 // toward the total.
 type responseMeter struct {
-	sink    *stageSink
-	onStart func()
+	sink      *stageSink
+	onStart   func()
+	onPrelude func([]string)
 
+	preludeOnce  sync.Once
 	modeSet      bool
 	sse          bool
 	buf          []byte // SSE event bytes, or the non-SSE JSON body
@@ -253,6 +261,34 @@ func looksLikeSSE(buf []byte) bool {
 		}
 	}
 	return false
+}
+
+// notePrelude reports the daemon's rewrite preview metadata once. The
+// prelude is emitted for fresh and cached rewrites alike; the caller uses
+// the rewrite-call counter to tell them apart.
+func (m *responseMeter) notePrelude(raw []byte) {
+	if m.onPrelude == nil {
+		return
+	}
+	m.preludeOnce.Do(func() {
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(raw, &payload) != nil {
+			return
+		}
+		for _, key := range []string{"lunarproxy_rewrite", "zkapi_rewrite"} {
+			metadata, ok := payload[key]
+			if !ok {
+				continue
+			}
+			var notice struct {
+				Texts []string `json:"texts"`
+			}
+			if json.Unmarshal(metadata, &notice) == nil && len(notice.Texts) > 0 {
+				m.onPrelude(notice.Texts)
+				return
+			}
+		}
+	})
 }
 
 // Observe accounts for forwarded response bytes. It is called after the
@@ -342,6 +378,7 @@ func (m *responseMeter) consumeSSEEvent(raw []byte) bool {
 	if data == "" || data == "[DONE]" {
 		return false
 	}
+	m.notePrelude([]byte(data))
 	chars, activity := responseJSONText([]byte(data))
 	if !activity {
 		return false
@@ -369,6 +406,7 @@ func sseEventData(raw []byte) string {
 // observeJSON handles a non-streaming response. Most arrive in one write and
 // are counted immediately; a split body is counted once it becomes valid.
 func (m *responseMeter) observeJSON() {
+	m.notePrelude(m.buf)
 	if chars, activity := responseJSONText(m.buf); activity {
 		m.chars = chars
 		m.report()
@@ -576,6 +614,7 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 		r.ContentLength = int64(len(body))
 
 		start := time.Now()
+		rewriteCallsAtStart := rewriteCalls.Load()
 		firstResp := make(chan struct{})
 		done := make(chan struct{})
 		defer close(done)
@@ -600,6 +639,14 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 		meter := &responseMeter{sink: sink, onStart: func() {
 			firstOnce.Do(func() { close(firstResp) })
 		}}
+		if hasRewriter {
+			meter.onPrelude = func(texts []string) {
+				if rewriteCalls.Load() != rewriteCallsAtStart {
+					return // the passthrough already logged this rewrite
+				}
+				sink.Line(fmt.Sprintf("Rewrote (cached): %q. Sending to remote model", previewOf(strings.Join(texts, " "))))
+			}
+		}
 		lw := &firstWriteWriter{ResponseWriter: w, meter: meter}
 
 		// The reverse proxy aborts a failed response copy with
@@ -886,6 +933,7 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rewriter proxy: read body: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	rewriteCalls.Add(1)
 	key := rp.cacheKey(body)
 	if cached, ok := rp.cache.get(key); ok {
 		rp.writeResponse(w, cached.status, cached.header, cached.body)

@@ -272,6 +272,58 @@ func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 	}
 }
 
+func TestResponseMeterPreludeCallback(t *testing.T) {
+	caps := &meterCapture{}
+	var texts []string
+	m := &responseMeter{sink: caps.sink(), onPrelude: func(got []string) { texts = append(texts, got...) }}
+	prelude := "data: " + `{"choices":[{"delta":{"reasoning_content":"[lunarproxy prompt rewrite — NOT target-model thinking]"}}],"lunarproxy_rewrite":{"texts":["Provide information about dogs."]}}` + "\n\n"
+	m.Observe([]byte(prelude), true)
+	m.Observe([]byte(prelude), true) // callback fires once
+	m.Finish()
+	if len(texts) != 1 || texts[0] != "Provide information about dogs." {
+		t.Fatalf("prelude texts = %q", texts)
+	}
+	if live, done := caps.snapshot(); len(live) != 0 || len(done) != 0 {
+		t.Fatalf("prelude was counted as a response: live=%q done=%q", live, done)
+	}
+}
+
+func TestRequestLifecycleLogsDaemonRewriteCache(t *testing.T) {
+	old := rewriteCalls.Load()
+	rewriteCalls.Store(0)
+	defer rewriteCalls.Store(old)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"reasoning_content":"[lunarproxy prompt rewrite — NOT target-model thinking]"}}],"lunarproxy_rewrite":{"texts":["Provide information about dogs."]}}` + "\n\n"))
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n"))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	caps := &meterCapture{}
+	lines := &lineCapture{}
+	srv := httptest.NewServer(requestLifecycle(rp, true, caps.sinkLines(lines.say)))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	got := lines.snapshot()
+	if len(got) != 2 || got[1] != `Rewrote (cached): "Provide information about dogs.". Sending to remote model` {
+		t.Fatalf("stage lines = %q", got)
+	}
+}
+
 func TestResponseMeterCountsToolCalls(t *testing.T) {
 	caps := &meterCapture{}
 	m := &responseMeter{sink: caps.sink()}
