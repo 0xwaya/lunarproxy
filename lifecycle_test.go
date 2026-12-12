@@ -10,16 +10,17 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestPreviewOf(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"PONG", "PONG [4 chars]"},
-		{"Tell me about dogs", "Tell me about dogs [18 chars]"},
-		{"line one\nline two", "line one line two [17 chars]"},
-		{"hello 世界", "hello 世界 [8 chars]"},
+		{"PONG", "PONG"},
+		{"Tell me about dogs", "Tell me about dogs"},
+		{"line one\nline two", "line one line two"},
+		{"hello 世界", "hello 世界"},
 		{"   ", "[empty]"},
 		{strings.Repeat("a", 100), strings.Repeat("a", 28) + " .... [100 chars]"},
 	}
@@ -48,6 +49,10 @@ func TestExtractPromptPreview(t *testing.T) {
 	}
 	if got := extractPromptPreview([]byte("not json")); got != "" {
 		t.Errorf("garbage should yield no preview, got %q", got)
+	}
+	tool := []byte(`{"messages":[{"role":"user","content":"translate"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"sunny"}]}`)
+	if got := extractPromptPreview(tool); got != "[tool result] sunny" {
+		t.Errorf("tool continuation preview = %q", got)
 	}
 }
 
@@ -126,7 +131,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 	if len(lines) < 3 {
 		t.Fatalf("expected stage lines, got %q", lines)
 	}
-	wantFirst := `Request received: "Tell me about dogs [18 chars]". Sending to remote model`
+	wantFirst := `Request received: "Tell me about dogs". Sending to remote model`
 	if lines[0] != wantFirst {
 		t.Errorf("first line = %q, want %q", lines[0], wantFirst)
 	}
@@ -154,7 +159,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp2.Body)
 	resp2.Body.Close()
-	if got := caps.snapshot()[0]; got != `Request received: "Tell me about dogs [18 chars]". Sending to rewrite` {
+	if got := caps.snapshot()[0]; got != `Request received: "Tell me about dogs". Sending to rewrite` {
 		t.Errorf("rewriter destination line = %q", got)
 	}
 
@@ -231,13 +236,16 @@ func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 	m := &responseMeter{sink: caps.sink()}
 
 	// The daemon's immediate preview: reasoning content plus the
-	// zkapi_rewrite marker. It must not start the response counter.
-	prelude := "data: " + `{"choices":[{"delta":{"reasoning_content":"[zkapi prompt rewrite — NOT target-model thinking]\n\"Provide information about dogs.\"\n[end prompt rewrite]"}}],"zkapi_rewrite":{"source":"x","message_index":0,"texts":["Provide information about dogs."]}}` + "\n\n"
+	// lunarproxy_rewrite marker. It must not start the response counter.
+	// The legacy zkapi_rewrite name is still recognized.
+	prelude := "data: " + `{"choices":[{"delta":{"reasoning_content":"[lunarproxy prompt rewrite — NOT target-model thinking]\n\"Provide information about dogs.\"\n[end prompt rewrite]"}}],"lunarproxy_rewrite":{"source":"x","message_index":0,"texts":["Provide information about dogs."]}}` + "\n\n"
+	legacy := "data: " + `{"choices":[{"delta":{"reasoning_content":"[zkapi prompt rewrite — NOT target-model thinking]\n\"Provide information about dogs.\"\n[end prompt rewrite]"}}],"zkapi_rewrite":{"source":"x","message_index":0,"texts":["Provide information about dogs."]}}` + "\n\n"
 	m.Observe([]byte(prelude), true)
-	// Target-model reasoning is not the answer either.
+	m.Observe([]byte(legacy), true)
+	// Target-model reasoning is real server output and counts.
 	m.Observe([]byte("data: "+`{"choices":[{"delta":{"reasoning_content":"thinking about dogs"}}]}`+"\n\n"), true)
-	if live, _ := caps.snapshot(); len(live) != 0 {
-		t.Fatalf("prelude/reasoning started the response: %q", live)
+	if live, _ := caps.snapshot(); len(live) != 1 || live[0] != "Received response: [19 chars]" {
+		t.Fatalf("prelude started the response or reasoning was not counted: %q", live)
 	}
 
 	// Real answer text, split across writes and an SSE event boundary.
@@ -250,7 +258,7 @@ func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 	m.Finish()
 
 	live, done := caps.snapshot()
-	want := []string{"Received response: [3 chars]", "Received response: [5 chars]"}
+	want := []string{"Received response: [19 chars]", "Received response: [22 chars]", "Received response: [24 chars]"}
 	if len(live) != len(want) {
 		t.Fatalf("live lines = %q, want %q", live, want)
 	}
@@ -259,8 +267,71 @@ func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 			t.Errorf("live[%d] = %q, want %q", i, live[i], want[i])
 		}
 	}
-	if len(done) != 1 || done[0] != "Received response: [5 chars]" {
+	if len(done) != 1 || done[0] != "Received response: [24 chars]" {
 		t.Errorf("final line = %q", done)
+	}
+}
+
+func TestResponseMeterCountsToolCalls(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+	m.Observe([]byte("data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"tool","arguments":"abc"}}]}}]}`+"\n\n"), true)
+	m.Observe([]byte("data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"def"}}]}}]}`+"\n\n"), true)
+	m.Finish()
+	live, done := caps.snapshot()
+	want := []string{"Received response: [7 chars]", "Received response: [10 chars]"}
+	if len(live) != len(want) {
+		t.Fatalf("live = %q, want %q", live, want)
+	}
+	for i := range want {
+		if live[i] != want[i] {
+			t.Errorf("live[%d] = %q, want %q", i, live[i], want[i])
+		}
+	}
+	if len(done) != 1 || done[0] != "Received response: [10 chars]" {
+		t.Errorf("final = %q", done)
+	}
+}
+
+func TestResponseMeterSniffsSSEWithoutContentType(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+	m.Observe([]byte("data: "+`{"choices":[{"delta":{"content":"hi"}}]}`+"\n\n"), false)
+	m.Finish()
+	live, done := caps.snapshot()
+	if len(live) != 1 || live[0] != "Received response: [2 chars]" || len(done) != 1 {
+		t.Fatalf("SSE sniff: live=%q done=%q", live, done)
+	}
+}
+
+// informationalWriter models a final response after a 1xx: unlike
+// httptest.ResponseRecorder it does not treat 103 as the final status.
+type informationalWriter struct {
+	header http.Header
+	code   int
+}
+
+func (w *informationalWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *informationalWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *informationalWriter) WriteHeader(code int)        { w.code = code }
+
+func TestResponseMeterSSEAfterInformationalHeader(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+	w := &firstWriteWriter{ResponseWriter: &informationalWriter{}, meter: m}
+	w.WriteHeader(103)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(200)
+	_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":"ok"}}]}` + "\n\n"))
+	m.Finish()
+	live, _ := caps.snapshot()
+	if len(live) != 1 || live[0] != "Received response: [2 chars]" {
+		t.Fatalf("1xx header: live=%q", live)
 	}
 }
 
@@ -429,7 +500,7 @@ func TestRewriterProxyLogsAndForwards(t *testing.T) {
 		if !bytes.Contains(gotBody, []byte(`"content":"dogs"`)) {
 			t.Errorf("%s: body not forwarded: %s", raw, gotBody)
 		}
-		want := `Rewrote: "Provide information about dogs. [31 chars]". Sending to remote model`
+		want := `Rewrote: "Provide information about dogs.". Sending to remote model`
 		if lines := caps.snapshot(); len(lines) != 1 || lines[0] != want {
 			t.Errorf("%s: stage lines = %q, want [%q]", raw, caps.snapshot(), want)
 		}
@@ -676,6 +747,42 @@ func TestRequestLifecycleNoKeepAliveForJSON(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != `{"ok":true}` {
 		t.Errorf("non-SSE response altered: %q", body)
+	}
+}
+
+func TestRewriterProxyCachesIdenticalRequests(t *testing.T) {
+	var calls atomic.Int32
+	real := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"texts\":[\"Provide information about dogs.\"]}"}}]}`))
+	}))
+	defer real.Close()
+
+	caps := &lineCapture{}
+	rpw, err := newRewriterProxy(real.URL, caps.say)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpw.Close()
+
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+rpw.Addr()+"/v1/chat/completions",
+			strings.NewReader(`{"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("identical rewrite reached the rewriter %d times, want 1", calls.Load())
+	}
+	lines := caps.snapshot()
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "Rewrote: ") || !strings.HasPrefix(lines[1], "Rewrote (cached): ") {
+		t.Fatalf("cache log lines = %q", lines)
 	}
 }
 

@@ -180,17 +180,19 @@ Received response: [342 chars]
 ```
 
 - The preview is the last user message (or a completions `prompt`),
-  whitespace-normalized and truncated; `[N chars]` is the full length.
-  Bodies over 8 MB are proxied unreported rather than buffered.
-- `Received response: [N chars]` is a live counter of answer text received
-  from the target model; on a terminal it updates in place as the response
-  grows (redirected output prints the first and final values). The daemon's
-  local rewrite prelude is not a response — it arrives before lease
-  acquisition and target inference — so it neither starts the counter nor
-  stops `Still waiting...`; target reasoning deltas are likewise not answer
-  text. Tool calls start the counter with no text. Each response write is
-  forwarded to the client before the counter parses it, so reporting never
-  buffers the stream.
+  whitespace-normalized. `[N chars]` appears only when the text is
+  truncated; a request that fits is shown in full without a length. A
+  tool-continuation request ends with a tool result, so it is shown as
+  `[tool result] …` rather than replaying the previous user prompt. Bodies
+  over 8 MB are proxied unreported rather than buffered.
+- `Received response: [N chars]` is a live counter of response text received
+  from the target model — answer content, target reasoning, and tool-call
+  names/arguments; on a terminal it updates in place as the response grows
+  (redirected output prints the first and final values). The daemon's local
+  rewrite prelude is not a response — it arrives before lease acquisition
+  and target inference — so it neither starts the counter nor stops
+  `Still waiting...`. Each response write is forwarded to the client before
+  the counter parses it, so reporting never buffers the stream.
 - `Still waiting...` ticks every 30s until the real response starts; for
   streaming requests that is the first answer content, for JSON the
   completed body.
@@ -198,7 +200,13 @@ Received response: [342 chars]
   lunarproxy's loopback passthrough (it hands the daemon that address as
   `--rewriter-url`), so the rewrite stage is reported too:
   `Rewrote: "Provide information about dogs ... [214 chars]". Sending to
-  remote model`. The first line then reads `... Sending to rewrite`.
+  remote model`. The first line then reads `... Sending to rewrite`. The
+  visible prelude label is `lunarproxy prompt rewrite`.
+- Identical rewrite requests are cached in memory (bounded, per lunarproxy
+  run). After a daemon restart the daemon re-normalizes earlier user turns to
+  rebuild its transcript; the cache replays the exact earlier response, so
+  history is not paraphrased differently. Cache hits are logged as
+  `Rewrote (cached): …`.
 - The passthrough is transparent: it resolves the configured rewriter URL to
   its chat-completions endpoint with exactly the daemon's rules (a URL with
   no path gains `/v1`, a full `/chat/completions` URL is used as-is), calls

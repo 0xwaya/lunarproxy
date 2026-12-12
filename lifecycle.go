@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -130,7 +131,8 @@ func previewOf(text string) string {
 	if len(runes) > 32 {
 		return string(runes[:28]) + " .... [" + strconv.Itoa(len(runes)) + " chars]"
 	}
-	return normalized + " [" + strconv.Itoa(len(runes)) + " chars]"
+	// The whole text fits: no length annotation needed.
+	return normalized
 }
 
 // extractPromptPreview pulls the human-meaningful part of a request body: the
@@ -147,6 +149,19 @@ func extractPromptPreview(body []byte) string {
 	}
 	if json.Unmarshal(body, &m) != nil {
 		return ""
+	}
+	// A tool-continuation request ends with a tool result, not a new user
+	// message. Show that instead of replaying the previous user prompt, which
+	// makes an automatic follow-up look like a duplicate request.
+	if len(m.Messages) > 0 {
+		last := m.Messages[len(m.Messages)-1]
+		if last.Role == "tool" || last.Role == "function" {
+			text := contentText(last.Content)
+			if text == "" {
+				return "[tool result]"
+			}
+			return "[tool result] " + text
+		}
 	}
 	for i := len(m.Messages) - 1; i >= 0; i-- {
 		if m.Messages[i].Role == "user" {
@@ -186,12 +201,12 @@ func contentText(raw json.RawMessage) string {
 	return strings.Join(texts, " ")
 }
 
-// responseMeter turns a proxied response body into a running answer-character
-// count. It deliberately measures only target-model answer text: the daemon's
-// local rewrite prelude is a reasoning_content delta (optionally carrying a
-// zkapi_rewrite marker) and arrives before any target response exists, so it
-// must not start "Received response". Reasoning deltas are likewise not the
-// answer; tool calls count as response activity but carry no answer text.
+// responseMeter turns a proxied response body into a running response-text
+// count. The daemon's local rewrite prelude is a reasoning_content delta
+// (carrying a zkapi_rewrite or lunarproxy_rewrite marker) and arrives before
+// any target response exists, so it must not start "Received response".
+// Target-model reasoning and tool-call text are real server output and count
+// toward the total.
 type responseMeter struct {
 	sink    *stageSink
 	onStart func()
@@ -224,6 +239,22 @@ func (m *responseMeter) report() {
 	m.sink.Live(m.line())
 }
 
+// looksLikeSSE recognizes an event stream from its first bytes, for the
+// case where a proxy or 1xx response hid the Content-Type from the writer.
+func looksLikeSSE(buf []byte) bool {
+	trimmed := bytes.TrimLeft(buf, " \t\r\n")
+	if len(trimmed) == 0 {
+		return false
+	}
+	for _, prefix := range []string{"data:", "event:", "id:", ":"} {
+		p := []byte(prefix)
+		if bytes.HasPrefix(trimmed, p) || bytes.HasPrefix(p, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
 // Observe accounts for forwarded response bytes. It is called after the
 // bytes have been written to the client, so reporting can never delay or
 // buffer the response.
@@ -236,10 +267,14 @@ func (m *responseMeter) Observe(p []byte, sse bool) {
 	}
 	if !m.sse {
 		m.buf = append(m.buf, p...)
-		m.observeJSON()
-		return
+		if !looksLikeSSE(m.buf) {
+			m.observeJSON()
+			return
+		}
+		m.sse = true
+	} else {
+		m.buf = append(m.buf, p...)
 	}
-	m.buf = append(m.buf, p...)
 	dirty := false
 	for {
 		raw, rest, ok := nextSSEEvent(m.buf)
@@ -300,8 +335,8 @@ func nextSSEEvent(buf []byte) (raw, rest []byte, ok bool) {
 	return nil, buf, false
 }
 
-// consumeSSEEvent parses one event and adds its target-model answer text to
-// the count. Returns whether anything counted as response activity.
+// consumeSSEEvent parses one event and adds its target-model response text
+// to the count. Returns whether anything counted as response activity.
 func (m *responseMeter) consumeSSEEvent(raw []byte) bool {
 	data := sseEventData(raw)
 	if data == "" || data == "[DONE]" {
@@ -346,30 +381,110 @@ func (m *responseMeter) observeJSON() {
 	}
 }
 
-// responseJSONText extracts answer text from a chat/completions payload.
+// responseText extracts text from a string-or-parts content field without
+// trimming it, so the character count matches what the client renders.
+func responseText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		switch p.Type {
+		case "text", "output_text", "input_text":
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
+}
+
+// toolCallText counts the function name and argument fragment of a streamed
+// tool call. Tool calls are part of the response too; without this a
+// tool-only turn would look like a zero-length answer.
+func toolCallText(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var call struct {
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &call) != nil {
+		return 0, true
+	}
+	return utf8.RuneCountInString(call.Function.Name) + utf8.RuneCountInString(call.Function.Arguments), true
+}
+
+func functionCallText(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var call struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	if json.Unmarshal(raw, &call) != nil {
+		return 0, true
+	}
+	return utf8.RuneCountInString(call.Name) + utf8.RuneCountInString(call.Arguments), true
+}
+
+// isRewriteNotice recognizes the daemon's local rewrite prelude even when
+// its zkapi_rewrite/lunarproxy_rewrite marker is absent. It is not
+// target-model output.
+func isRewriteNotice(text string) bool {
+	return strings.Contains(text, "[zkapi prompt rewrite") ||
+		strings.Contains(text, "[lunarproxy prompt rewrite") ||
+		strings.Contains(text, "NOT target-model thinking")
+}
+
+// responseJSONText extracts response text from a chat/completions payload:
+// answer content, target-model reasoning, and tool-call names/arguments.
 // Streaming deltas, non-streaming messages and legacy completion text are
-// supported. Rewrite preludes live only in reasoning_content and are ignored.
+// supported. The daemon's local rewrite prelude is metadata, not response
+// output, so its reasoning is excluded.
 func responseJSONText(raw []byte) (chars int, activity bool) {
 	var payload struct {
 		Choices []struct {
 			Delta struct {
-				Content   string            `json:"content"`
-				ToolCalls []json.RawMessage `json:"tool_calls"`
+				Content          json.RawMessage   `json:"content"`
+				ReasoningContent json.RawMessage   `json:"reasoning_content"`
+				ToolCalls        []json.RawMessage `json:"tool_calls"`
+				FunctionCall     json.RawMessage   `json:"function_call"`
 			} `json:"delta"`
 			Message struct {
-				Content string `json:"content"`
+				Content          json.RawMessage   `json:"content"`
+				ReasoningContent json.RawMessage   `json:"reasoning_content"`
+				ToolCalls        []json.RawMessage `json:"tool_calls"`
+				FunctionCall     json.RawMessage   `json:"function_call"`
 			} `json:"message"`
 			Text string `json:"text"`
 		} `json:"choices"`
-		Error json.RawMessage `json:"error"`
+		Error        json.RawMessage `json:"error"`
+		ZkapiRewrite json.RawMessage `json:"zkapi_rewrite"`
+		LunarRewrite json.RawMessage `json:"lunarproxy_rewrite"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return 0, false
 	}
+	prelude := (len(payload.ZkapiRewrite) > 0 && string(payload.ZkapiRewrite) != "null") ||
+		(len(payload.LunarRewrite) > 0 && string(payload.LunarRewrite) != "null")
 	for _, choice := range payload.Choices {
-		text := choice.Delta.Content
+		text := responseText(choice.Delta.Content)
 		if text == "" {
-			text = choice.Message.Content
+			text = responseText(choice.Message.Content)
 		}
 		if text == "" {
 			text = choice.Text
@@ -378,7 +493,31 @@ func responseJSONText(raw []byte) (chars int, activity bool) {
 			chars += utf8.RuneCountInString(text)
 			activity = true
 		}
-		if len(choice.Delta.ToolCalls) > 0 {
+		if !prelude {
+			reasoning := responseText(choice.Delta.ReasoningContent)
+			if reasoning == "" {
+				reasoning = responseText(choice.Message.ReasoningContent)
+			}
+			if reasoning != "" && !isRewriteNotice(reasoning) {
+				chars += utf8.RuneCountInString(reasoning)
+				activity = true
+			}
+		}
+		calls := choice.Delta.ToolCalls
+		if len(calls) == 0 {
+			calls = choice.Message.ToolCalls
+		}
+		for _, call := range calls {
+			n, active := toolCallText(call)
+			chars += n
+			activity = activity || active
+		}
+		if n, active := functionCallText(choice.Delta.FunctionCall); active {
+			chars += n
+			activity = true
+		}
+		if n, active := functionCallText(choice.Message.FunctionCall); active {
+			chars += n
 			activity = true
 		}
 	}
@@ -520,11 +659,12 @@ func (w *firstWriteWriter) isLocalError() bool {
 }
 
 // mark records that the response has started and refreshes the idle
-// timestamp. Callers hold mu.
+// timestamp. Callers hold mu. A 1xx response may precede the final headers,
+// so the content type is re-checked on every call; sse only ever turns on.
 func (w *firstWriteWriter) mark() {
-	if !w.headersSent {
-		w.headersSent = true
-		w.sse = strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
+	w.headersSent = true
+	if strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream") {
+		w.sse = true
 	}
 	w.last = time.Now()
 }
@@ -604,16 +744,68 @@ func (w *firstWriteWriter) injectKeepAlive() (ok bool) {
 	return true
 }
 
+// cachedRewrite is a successful rewriter response kept for replay. The
+// daemon re-normalizes every user turn after a restart; replaying the exact
+// earlier response keeps that backfill from changing the target transcript.
+type cachedRewrite struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+type rewriteCache struct {
+	mu      sync.Mutex
+	entries map[[32]byte]cachedRewrite
+	order   [][32]byte
+	bytes   int
+}
+
+const (
+	maxRewriteCacheEntries = 512
+	maxRewriteCacheBytes   = 32 << 20
+)
+
+func (c *rewriteCache) get(key [32]byte) (cachedRewrite, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *rewriteCache) put(key [32]byte, entry cachedRewrite) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[[32]byte]cachedRewrite)
+	}
+	if _, exists := c.entries[key]; exists {
+		return
+	}
+	c.entries[key] = entry
+	c.order = append(c.order, key)
+	c.bytes += len(entry.body)
+	for len(c.order) > maxRewriteCacheEntries || (c.bytes > maxRewriteCacheBytes && len(c.order) > 1) {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		if old, ok := c.entries[oldest]; ok {
+			c.bytes -= len(old.body)
+			delete(c.entries, oldest)
+		}
+	}
+}
+
 // rewriterProxy sits between the zkapi daemon and the real rewriter endpoint:
 // lunarproxy hands the daemon its own loopback address as --rewriter-url, so
 // every rewrite call passes through here. That makes the rewritten prompt
 // observable for the stage report while the real rewriter still does all the
-// work; responses are forwarded byte-for-byte.
+// work; responses are forwarded byte-for-byte. Identical requests are cached
+// so a daemon restart cannot re-paraphrase earlier turns differently.
 type rewriterProxy struct {
 	endpoint string // the real rewriter's chat-completions endpoint
 	say      func(string)
 	ln       net.Listener
 	client   *http.Client
+	cache    rewriteCache
 }
 
 // rewriterEndpoint resolves a configured rewriter URL to its chat-completions
@@ -694,6 +886,12 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rewriter proxy: read body: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	key := rp.cacheKey(body)
+	if cached, ok := rp.cache.get(key); ok {
+		rp.writeResponse(w, cached.status, cached.header, cached.body)
+		rp.logRewrite(cached.status, cached.body, true)
+		return
+	}
 	up, err := http.NewRequestWithContext(r.Context(), r.Method, rp.endpoint, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)
@@ -716,17 +914,42 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rewriter proxy: read response: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if resp.StatusCode/100 == 2 {
+		rp.cache.put(key, cachedRewrite{status: resp.StatusCode, header: resp.Header.Clone(), body: append([]byte(nil), respBody...)})
+	}
+	rp.logRewrite(resp.StatusCode, respBody, false)
+	rp.writeResponse(w, resp.StatusCode, resp.Header, respBody)
+}
+
+func (rp *rewriterProxy) cacheKey(body []byte) [32]byte {
+	h := sha256.New()
+	_, _ = io.WriteString(h, rp.endpoint)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(body)
+	var key [32]byte
+	copy(key[:], h.Sum(nil))
+	return key
+}
+
+func (rp *rewriterProxy) logRewrite(status int, body []byte, cached bool) {
 	switch {
-	case resp.StatusCode/100 != 2:
-		rp.say(fmt.Sprintf("Rewrite call failed: HTTP %d", resp.StatusCode))
+	case status/100 != 2:
+		rp.say(fmt.Sprintf("Rewrite call failed: HTTP %d", status))
 	default:
-		if content := chatChoiceContent(respBody); content != "" {
-			rp.say(fmt.Sprintf("Rewrote: %q. Sending to remote model", previewOf(rewriterContentPreview(content))))
+		prefix := "Rewrote"
+		if cached {
+			prefix = "Rewrote (cached)"
+		}
+		if content := chatChoiceContent(body); content != "" {
+			rp.say(fmt.Sprintf("%s: %q. Sending to remote model", prefix, previewOf(rewriterContentPreview(content))))
 		} else {
-			rp.say("Rewrote: [response carried no content]. Sending to remote model")
+			rp.say(prefix + ": [response carried no content]. Sending to remote model")
 		}
 	}
-	for k, vs := range resp.Header {
+}
+
+func (rp *rewriterProxy) writeResponse(w http.ResponseWriter, status int, header http.Header, body []byte) {
+	for k, vs := range header {
 		if forwardSkipHeaders[k] {
 			continue
 		}
@@ -734,8 +957,8 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(k, v)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBody)
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 // rewriterContentPreview unwraps the rewriter's response contract — a JSON
