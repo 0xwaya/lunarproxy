@@ -131,11 +131,12 @@ func cmdStart(args []string) error {
 	case "direct":
 		relayArgs = append(relayArgs, "--relay-url=")
 	}
-	if cfg.RewriterURL != "" {
-		relayArgs = append(relayArgs, "--rewriter-url", cfg.RewriterURL)
-		if cfg.RewriterModel != "" {
-			relayArgs = append(relayArgs, "--rewriter-model", cfg.RewriterModel)
-		}
+	// With a rewriter configured, the daemon's rewrite calls are routed
+	// through lunarproxy's loopback passthrough so each rewrite is a reported
+	// stage; the real endpoint still does the work.
+	relayArgs, hasRewriter, err := serveRewriterPassthrough(cfg, relayArgs)
+	if err != nil {
+		return err
 	}
 	if len(relayArgs) > 0 {
 		apply := exec.Command(bin, append([]string{"--config-dir", cfg.ZKAPIConfigDir, "config"}, relayArgs...)...)
@@ -164,7 +165,7 @@ func cmdStart(args []string) error {
 	}
 
 	// 4. lunarproxy's own OpenAI-compatible API.
-	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc)
+	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc, hasRewriter)
 	if err != nil {
 		stopAll(zkChild, transportChild)
 		return err

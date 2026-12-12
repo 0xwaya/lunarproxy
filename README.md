@@ -167,3 +167,28 @@ on serve), and embedded Arti's state/cache (`~/.local/state/shadenet/arti`,
   through verbatim.
 - `GET /healthz` → `{"lunarproxy":"ok","zkapi":"reachable|down","transport":{...}}`.
 - Optional `Authorization: Bearer <api_key>` on `/v1/*` when configured.
+
+## Request stage logging
+
+Every `POST /v1/*` prints its main stages to stdout, even in default
+(non-verbose) mode:
+
+```
+Request received: "Tell me about dogs .... [184 chars]". Sending to remote model
+Still waiting... 30s
+Received response
+```
+
+- The preview is the last user message (or a completions `prompt`),
+  whitespace-normalized and truncated; `[N chars]` is the full length.
+  Bodies over 8 MB are proxied unreported rather than buffered.
+- `Still waiting...` ticks every 30s until the first response byte; for
+  streaming requests that is the first chunk, for JSON the completed body.
+- With a rewriter configured, the daemon's rewrite calls are routed through
+  lunarproxy's loopback passthrough (it hands the daemon that address as
+  `--rewriter-url`), so the rewrite stage is reported too:
+  `Rewrote: "Provide information about dogs ... [214 chars]". Sending to
+  remote model`. The real rewriter still does all the work and responses
+  are forwarded byte-for-byte; the first line then reads
+  `... Sending to rewrite`.
+- `GET /v1/models` (served from cache) is not reported.
