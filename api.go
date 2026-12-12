@@ -85,6 +85,11 @@ func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, hasRewriter bool) (
 
 // upstreamError writes the proxy's standard 502 JSON shape.
 func upstreamError(w http.ResponseWriter, detail string) {
+	// Tell the lifecycle wrapper this is our own error, not a response from
+	// the daemon, so it is never counted as model output.
+	if marker, ok := w.(interface{ MarkLocalError() }); ok {
+		marker.MarkLocalError()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadGateway)
 	_ = json.NewEncoder(w).Encode(map[string]any{

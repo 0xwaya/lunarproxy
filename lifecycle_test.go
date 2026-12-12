@@ -191,6 +191,41 @@ func (c *meterCapture) snapshot() (live, done []string) {
 	return append([]string(nil), c.live...), append([]string(nil), c.done...)
 }
 
+func (c *meterCapture) sinkLines(line func(string)) *stageSink {
+	s := c.sink()
+	s.Line = line
+	return s
+}
+
+func TestRequestLifecycleLocalErrorIsNotAModelResponse(t *testing.T) {
+	caps := &meterCapture{}
+	lines := &lineCapture{}
+	// Simulate the reverse proxy's ErrorHandler: lunarproxy itself answers
+	// because the daemon is unreachable.
+	srv := httptest.NewServer(requestLifecycle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamError(w, "dial failed")
+	}), false, caps.sinkLines(lines.say)))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	live, done := caps.snapshot()
+	if len(live) != 0 || len(done) != 0 {
+		t.Errorf("local error was reported as a model response: live=%q done=%q", live, done)
+	}
+	got := lines.snapshot()
+	if len(got) != 2 || got[1] != "No response: the zkapi daemon is unavailable" {
+		t.Errorf("stage lines = %q", got)
+	}
+}
+
 func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 	caps := &meterCapture{}
 	m := &responseMeter{sink: caps.sink()}
