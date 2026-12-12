@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"net/http"
@@ -262,6 +263,73 @@ func TestRewriterProxyLogsAndForwards(t *testing.T) {
 	}
 	if lines := caps2.snapshot(); len(lines) != 1 || lines[0] != "Rewrite call failed: HTTP 500" {
 		t.Errorf("failure lines = %q", caps2.snapshot())
+	}
+}
+
+func TestRequestLifecyclePreservesStreaming(t *testing.T) {
+	// The daemon streams SSE chunks one apart in time; the client must see
+	// each chunk as it arrives. A wrapper that hides http.Flusher from the
+	// reverse proxy's ResponseController would batch them until completion.
+	old := stillWaitingAfter
+	stillWaitingAfter = time.Hour // no ticks during this short test
+	defer func() { stillWaitingAfter = old }()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("upstream has no flusher")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		for _, chunk := range []string{"data: chunk0\n\n", "data: chunk1\n\n", "data: chunk2\n\n"} {
+			_, _ = w.Write([]byte(chunk))
+			flusher.Flush()
+			time.Sleep(60 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, false, func(string) {}))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/v1/chat/completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Errorf("content type = %q, want text/event-stream", ct)
+	}
+	br := bufio.NewReader(resp.Body)
+	var arrivals []time.Duration
+	start := time.Now()
+	for len(arrivals) < 4 {
+		line, rerr := br.ReadString('\n')
+		if rerr != nil {
+			break
+		}
+		if strings.HasPrefix(line, "data:") {
+			arrivals = append(arrivals, time.Since(start))
+		}
+	}
+	if len(arrivals) != 4 {
+		t.Fatalf("got %d data lines, want 4", len(arrivals))
+	}
+	// The stream takes ~180ms; buffered delivery would collapse all four
+	// chunks into a few milliseconds at the end.
+	if span := arrivals[3] - arrivals[0]; span < 100*time.Millisecond {
+		t.Errorf("SSE arrived buffered: all chunks within %v (stream spans ~180ms)", span)
 	}
 }
 

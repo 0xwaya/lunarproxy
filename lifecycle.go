@@ -164,8 +164,7 @@ func requestLifecycle(next http.Handler, hasRewriter bool, say func(string)) htt
 
 // firstWriteWriter fires onFirst when the first response body byte is
 // written — headers alone do not count, so a slow non-streaming completion is
-// reported when its content actually arrives. Embedding keeps the writer's
-// optional interfaces (Flush for SSE, Hijack) intact.
+// reported when its content actually arrives.
 type firstWriteWriter struct {
 	http.ResponseWriter
 	onFirst func()
@@ -178,6 +177,17 @@ func (w *firstWriteWriter) Write(p []byte) (int, error) {
 		w.onFirst()
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+// Flush forwards to the underlying writer when it supports flushing. This
+// must be an explicit method: embedding an http.ResponseWriter interface
+// promotes only the interface's own methods, so the wrapper would not
+// implement http.Flusher, the reverse proxy's ResponseController would not
+// see a flusher, and every SSE stream would buffer until completion.
+func (w *firstWriteWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // rewriterProxy sits between the zkapi daemon and the real rewriter endpoint:
