@@ -249,7 +249,10 @@ processes:
 - On Linux, children get a parent-death signal, so a lunarproxy panic or
   SIGKILL still takes them down. On the next start, stale pidfiles are
   checked against host, executable and `/proc` start time before a surviving
-  child is terminated; an unrelated process is never signaled.
+  child is terminated; an unrelated process is never signaled. Orphans from
+  versions that predate pidfiles are also reaped by matching the expected
+  executable and full command line (and, for walletd, its `--listen`
+  address), so an upgrade cannot be blocked by an old daemon or companion.
 - A child exit is detected directly (not by polling a port). Its whole
   process group is swept, so a daemon's orphaned wallet companion cannot
   linger, and the child restarts with capped exponential backoff (1s → 30s).

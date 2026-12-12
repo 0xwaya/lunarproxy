@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -104,6 +105,107 @@ func removeChildPIDFile(path string) {
 	if path != "" {
 		_ = os.Remove(path)
 	}
+}
+
+// processArgs returns a process's NUL-separated command line.
+func processArgs(pid int) ([]string, bool) {
+	if runtime.GOOS != "linux" || pid <= 0 {
+		return nil, false
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, false
+	}
+	parts := bytes.Split(raw, []byte{0})
+	args := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if len(part) > 0 {
+			args = append(args, string(part))
+		}
+	}
+	return args, true
+}
+
+func sameUser(pid int) bool {
+	info, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	if err != nil {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Getuid()
+}
+
+func hasAllArgs(args, required []string) bool {
+	for _, want := range required {
+		found := false
+		for _, arg := range args {
+			if arg == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// reapMatchingProcesses terminates orphaned children from older versions
+// that predate pidfiles. It only signals processes owned by this user whose
+// executable and full command line match the expected child, so an
+// unrelated process is never touched. Required args must be non-empty.
+func reapMatchingProcesses(expectedExe string, requiredArgs ...string) error {
+	if runtime.GOOS != "linux" || len(requiredArgs) == 0 {
+		return nil
+	}
+	wantExe := expectedExe
+	if resolved, err := filepath.EvalSymlinks(wantExe); err == nil {
+		wantExe = resolved
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var victims []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == os.Getpid() || !sameUser(pid) {
+			continue
+		}
+		exe, _, ok := processIdentity(pid)
+		if !ok || exe != wantExe {
+			continue
+		}
+		args, ok := processArgs(pid)
+		if !ok || !hasAllArgs(args, requiredArgs) {
+			continue
+		}
+		victims = append(victims, pid)
+	}
+	for _, pid := range victims {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		alive := false
+		for _, pid := range victims {
+			if _, _, ok := processIdentity(pid); ok {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for _, pid := range victims {
+		if _, _, ok := processIdentity(pid); ok {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	return nil
 }
 
 // acquireInstanceLock prevents two lunarproxy processes from managing the

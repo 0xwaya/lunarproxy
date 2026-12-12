@@ -97,6 +97,7 @@ func cmdStart(args []string) error {
 			}
 			argv := []string{snBin, "--config", configPath, "proxy"}
 			pidfile := shadenetPIDFile(cfg)
+			_ = reapMatchingProcesses(snBin, "--config", configPath, "proxy")
 			_ = reapChildPIDFile(pidfile, snBin)
 			transportChild, err = startChildWithPIDFile("shadenet", argv, env, "", pidfile)
 			if err != nil {
@@ -229,6 +230,7 @@ func cmdStart(args []string) error {
 				switch st.name {
 				case "zkapi":
 					pidfile := zkapiPIDFile(cfg)
+					_ = reapMatchingProcesses(bin, "--config-dir", cfg.ZKAPIConfigDir, "serve")
 					_ = reapChildPIDFile(pidfile, bin)
 					next, err = startChildWithPIDFile("zkapi", z.lastArgs, env, "", pidfile)
 				case "shadenet":
@@ -350,6 +352,7 @@ func rewriteNote(cfg *Config) string {
 func startZKAPIDaemon(bin string, cfg *Config, env []string, zkAddr string) (*supervisedChild, error) {
 	argv := []string{bin, "--config-dir", cfg.ZKAPIConfigDir, "serve"}
 	for attempt := 0; ; attempt++ {
+		_ = reapMatchingProcesses(bin, "--config-dir", cfg.ZKAPIConfigDir, "serve")
 		child, err := startChildWithPIDFile("zkapi", argv, env, "", zkapiPIDFile(cfg))
 		if err != nil {
 			return nil, err
@@ -423,7 +426,7 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 			if setupNeeded {
 				return fmt.Errorf("%w (zkapi exited)", errSetupNeeded)
 			}
-			return errors.New("zkapi exited during startup; rerun lunarproxy start")
+			return fmt.Errorf("zkapi exited during startup; rerun lunarproxy start%s", tailNote(tail))
 		case err := <-portCh:
 			if err != nil {
 				return err
@@ -440,12 +443,14 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 // ready") while client requests would only queue behind recovery.
 func waitInferenceReady(child *supervisedChild, zkAddr string) error {
 	client := &http.Client{Timeout: 2 * time.Second}
-	deadline := time.Now().Add(15 * time.Minute)
+	started := time.Now()
+	deadline := started.Add(15 * time.Minute)
+	notice := started.Add(10 * time.Second)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if child.exited() {
-			return errors.New("zkapi exited during startup")
+			return fmt.Errorf("zkapi exited during startup%s", tailNote(child.tail.snapshot()))
 		}
 		req, _ := http.NewRequest(http.MethodGet, "http://"+zkAddr+"/healthz", nil)
 		resp, err := client.Do(req)
@@ -456,12 +461,16 @@ func waitInferenceReady(child *supervisedChild, zkAddr string) error {
 				return nil
 			}
 		}
+		if !notice.IsZero() && time.Now().After(notice) {
+			fmt.Println("zkapi: waiting for wallet/RPC recovery to finish before serving inference…")
+			notice = time.Time{}
+		}
 		if time.Now().After(deadline) {
-			return errors.New("zkapi did not become ready within 15m")
+			return fmt.Errorf("zkapi did not become ready within 15m%s", tailNote(child.tail.snapshot()))
 		}
 		select {
 		case <-child.doneCh:
-			return errors.New("zkapi exited during startup")
+			return fmt.Errorf("zkapi exited during startup%s", tailNote(child.tail.snapshot()))
 		case <-ticker.C:
 		}
 	}

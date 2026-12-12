@@ -49,6 +49,56 @@ func TestChildPIDFileDoesNotKillReusedPID(t *testing.T) {
 	}
 }
 
+func waitArgs(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if args, ok := processArgs(pid); ok && len(args) > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("child command line did not appear")
+}
+
+func TestReapMatchingProcesses(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep not available")
+	}
+	cmd := exec.Command(sleep, "37")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitArgs(t, cmd.Process.Pid)
+	if err := reapMatchingProcesses(sleep, "37"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("matching child was not terminated")
+	}
+}
+
+func TestReapMatchingLeavesOtherArgs(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep not available")
+	}
+	cmd := exec.Command(sleep, "38")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitArgs(t, cmd.Process.Pid)
+	if err := reapMatchingProcesses(sleep, "39"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := processIdentity(cmd.Process.Pid); !ok {
+		t.Fatal("non-matching child was terminated")
+	}
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+}
+
 func TestInstanceLockIsExclusive(t *testing.T) {
 	t.Setenv("LUNARPROXY_CONFIG", filepath.Join(t.TempDir(), "config.json"))
 	cfg := &Config{Listen: "127.0.0.1:18790"}
