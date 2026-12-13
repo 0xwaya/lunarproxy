@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -41,5 +42,17 @@ func TestWaitInferenceReadyAcceptsUngatedDaemon(t *testing.T) {
 	child := &supervisedChild{doneCh: make(chan struct{})}
 	if err := waitInferenceReady(child, strings.TrimPrefix(srv.URL, "http://")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTransientStartupFailure(t *testing.T) {
+	if !transientStartupFailure(errors.New("zkapi exited: could not verify Sepolia access; check the server connection and retry")) {
+		t.Fatal("transport failure was not retryable")
+	}
+	if transientStartupFailure(errors.New("configuration is missing; run config --setup")) {
+		t.Fatal("configuration error was treated as transient")
+	}
+	if transientStartupFailure(nil) {
+		t.Fatal("nil error was transient")
 	}
 }

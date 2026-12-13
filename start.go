@@ -106,7 +106,7 @@ func cmdStart(args []string) error {
 			if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("shadenet state not found at %s; run lunarproxy deposit shadenet first", configPath)
 			}
-			argv := []string{snBin, "--config", configPath, "proxy"}
+			argv := []string{snBin, "--config", configPath, "proxy", "--preopen"}
 			pidfile := shadenetPIDFile(cfg)
 			_ = reapMatchingProcesses(snBin, "--config", configPath, "proxy")
 			_ = reapChildPIDFile(pidfile, snBin)
@@ -247,7 +247,10 @@ func cmdStart(args []string) error {
 		backend = apiBackend{target: target, name: "zkapi daemon", healthAddr: zkAddr}
 	}
 	mc.loadPersisted()
-	mc.kick()
+	// Do not prefetch the model catalog here. On ShadeNet a cold catalog
+	// fetch can hold a session stream for minutes and starve the first chat;
+	// the cache is refreshed on demand, and the POST gate keeps it out of
+	// active conversations.
 	stopAPI, err := serveAPI(cfg.Listen, backend, cfg.APIKey, mc, rewriter)
 	if err != nil {
 		if rewriter != nil {
@@ -432,6 +435,11 @@ func rewriteNote(cfg *Config) string {
 // non-TTY context the caller gets a pointer to `lunarproxy deposit zkapi`.
 func startZKAPIDaemon(bin string, cfg *Config, env []string, zkAddr string) (*supervisedChild, error) {
 	argv := []string{bin, "--config-dir", cfg.ZKAPIConfigDir, "serve"}
+	if verbose {
+		// The operator asked for full child diagnostics; let the daemon
+		// forward its companion's logs too (it gates them on --verbose).
+		argv = append(argv, "--verbose")
+	}
 	for attempt := 0; ; attempt++ {
 		_ = reapMatchingProcesses(bin, "--config-dir", cfg.ZKAPIConfigDir, "serve")
 		child, err := startChildWithPIDFile("zkapi", argv, env, "", zkapiPIDFile(cfg))
@@ -467,15 +475,35 @@ func startZKAPIDaemon(bin string, cfg *Config, env []string, zkAddr string) (*su
 			}
 			return nil, errors.New("the zkapi profile needs interactive setup; run lunarproxy deposit zkapi in a terminal (resumable)")
 		}
+		if transientStartupFailure(err) && attempt < 6 {
+			delay := time.Duration(1<<attempt) * 5 * time.Second
+			if delay > time.Minute {
+				delay = time.Minute
+			}
+			fmt.Printf("zkapi: transient transport failure; retrying in %s (attempt %d/6)\n", delay, attempt+1)
+			time.Sleep(delay)
+			continue
+		}
 		return nil, err
 	}
+}
+
+// transientStartupFailure recognizes the daemon's retryable access-check
+// failure. It prints no config-setup marker, so it must not be confused with
+// a missing profile. Other startup errors (bad config, funding, wallet
+// state) are returned immediately.
+func transientStartupFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "could not verify Sepolia access; check the server connection and retry")
 }
 
 // waitReadyLines drains child output until the API port accepts (readiness)
 // or an exit/deadline. Deposit banners print as they are parsed.
 func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAddr string) error {
 	portCh := make(chan error, 1)
-	go func() { portCh <- waitForPort(zkAddr, 15*time.Minute) }()
+	go func() { portCh <- waitForPort(zkAddr, 30*time.Minute) }()
 	setupNeeded := false
 	var tail []string // last lines, shown in the exit error when not verbose
 	for {
@@ -525,7 +553,7 @@ func waitReadyLines(child *supervisedChild, info *DepositInfo, ready *bool, zkAd
 func waitInferenceReady(child *supervisedChild, zkAddr string) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	started := time.Now()
-	deadline := started.Add(15 * time.Minute)
+	deadline := started.Add(30 * time.Minute)
 	notice := started.Add(10 * time.Second)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -547,7 +575,7 @@ func waitInferenceReady(child *supervisedChild, zkAddr string) error {
 			notice = time.Time{}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("zkapi did not become ready within 15m%s", tailNote(child.tail.snapshot()))
+			return fmt.Errorf("zkapi did not become ready within 30m%s", tailNote(child.tail.snapshot()))
 		}
 		select {
 		case <-child.doneCh:
