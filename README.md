@@ -229,6 +229,13 @@ Received response: [342 chars]
   ... [214 chars]". Sending to remote model`; the first line reads
   `... Sending to rewrite`. The visible prelude label is
   `lunarproxy prompt rewrite`.
+- Before the rewritten request leaves lunarproxy, every system/developer
+  message is replaced by one fixed canonical harness prompt. The pi profile
+  is the static pi 1.0.0 default (tool instructions and rules, without docs
+  paths, cwd, skills, project context, or model identity); Claude Code, Codex
+  CLI, Gemini CLI, and opencode have concise canonical profiles. Unknown or
+  custom prompts fall back to a generic minimal assistant prompt. User,
+  assistant, and tool messages are not rewritten by this step.
 - The transcript and an in-memory response cache live in lunarproxy. A
   transcript cache hit (no rewriter HTTP call) is logged as
   `Rewrote (cached): …`, so `Sending to rewrite` is never followed by

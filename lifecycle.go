@@ -946,11 +946,13 @@ func newRewriterProxy(rawURL string, say func(string)) (*rewriterProxy, error) {
 // the rewriter is a local service and a proxy would break loopback access.
 func directRewriterClient() *http.Client {
 	tr := &http.Transport{
-		Proxy:                  nil,
-		DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
-		TLSHandshakeTimeout:    10 * time.Second,
-		ResponseHeaderTimeout:  90 * time.Second,
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout: 10 * time.Second,
+		// A local rewriter model may need to load before its first token;
+		// 90s turns a cold model load into a failed chat.
+		ResponseHeaderTimeout:  5 * time.Minute,
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 64 << 10,
 	}

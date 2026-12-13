@@ -77,7 +77,53 @@ func (s *rewriterState) Close() error {
 	return nil
 }
 
-// Rewrite normalizes the request's user turns through the transcript. The
+// minimalSystemPrompt replaces the caller's system/developer messages before
+// the request leaves lunarproxy. Harness prompts commonly embed the user's
+// home directory, cwd, installed skills, and local paths; none of that is
+// needed by the target model, and forwarding it defeats the rewriter's
+// identity-privacy purpose.
+const minimalSystemPrompt = "You are a helpful AI assistant. Follow the user's instructions."
+
+// sanitizeSystemMessages drops every system/developer message and prepends
+// one fixed, identity-free system prompt. Non-system messages (including
+// assistant/tool history) are preserved verbatim.
+func sanitizeSystemMessages(body []byte) ([]byte, error) {
+	var request map[string]json.RawMessage
+	if json.Unmarshal(body, &request) != nil || request == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	rawMessages, ok := request["messages"]
+	if !ok {
+		return body, nil
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(rawMessages, &messages) != nil {
+		return nil, errors.New("invalid messages")
+	}
+	fixed, _ := json.Marshal(map[string]string{
+		"role":    "system",
+		"content": canonicalHarnessPrompt(messages),
+	})
+	kept := make([]json.RawMessage, 0, len(messages)+1)
+	kept = append(kept, fixed)
+	for _, raw := range messages {
+		var message struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &message) != nil {
+			return nil, errors.New("invalid message")
+		}
+		if message.Role == "system" || message.Role == "developer" {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	request["messages"], _ = json.Marshal(kept)
+	return json.Marshal(request)
+}
+
+// Rewrite normalizes the request's user turns through the transcript and
+// replaces the caller's system prompt with a fixed identity-free one. The
 // transcript is stateful and must be serialized; the forwarder it calls is
 // safe for concurrent use.
 func (s *rewriterState) Rewrite(ctx context.Context, body []byte) ([]byte, *rewriter.Notice, error) {
@@ -85,6 +131,10 @@ func (s *rewriterState) Rewrite(ctx context.Context, body []byte) ([]byte, *rewr
 	defer s.mu.Unlock()
 	calls := rewriteCalls.Load()
 	rewritten, notice, err := s.transcript.Rewrite(ctx, body, s.cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	rewritten, err = sanitizeSystemMessages(rewritten)
 	if err != nil {
 		return nil, nil, err
 	}
