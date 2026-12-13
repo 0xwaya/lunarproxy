@@ -73,7 +73,9 @@ it from a file; `none` clears) · `--shadenet-token-file` · `--shadenet-dir`
 (state dir with `config.toml`/`identity.json`; needed for `start` to spawn the
 proxy and for `deposit` to `init` a fresh identity) · `--shadenet-bin` ·
 `--zkapi-bin` · `--zkapi-config-dir` · `--zkapi-port` (default 8791) ·
-`--rewriter-url` / `--rewriter-model` (local rewriter LLM) · `--api-key`
+`--rewriter-url` / `--rewriter-model` (local rewriter LLM) ·
+`--rewriter-api-key` · `--rewriter-notice reasoning|metadata|off` ·
+`--rewriter-instruction-file` · `--api-key`
 (optional Bearer key for lunarproxy's API; `none` clears) ·
 `--testnet-password` (the zkapi sepolia shared testnet password, set once;
 `@file` reads it from a file, `none` clears — it is passed to the daemon as
@@ -196,31 +198,28 @@ Received response: [342 chars]
 - `Still waiting...` ticks every 30s until the real response starts; for
   streaming requests that is the first answer content, for JSON the
   completed body.
-- With a rewriter configured, the daemon's rewrite calls are routed through
-  lunarproxy's loopback passthrough (it hands the daemon that address as
-  `--rewriter-url`), so the rewrite stage is reported too:
-  `Rewrote: "Provide information about dogs ... [214 chars]". Sending to
-  remote model`. The first line then reads `... Sending to rewrite`. The
-  visible prelude label is `lunarproxy prompt rewrite`.
-- Identical rewrite requests are cached in memory (bounded, per lunarproxy
-  run). After a daemon restart the daemon re-normalizes earlier user turns to
-  rebuild its transcript; the cache replays the exact earlier response, so
-  history is not paraphrased differently. Cache hits are logged as
-  `Rewrote (cached): …`. A daemon-side transcript cache hit (no rewriter
-  HTTP call at all) is reported the same way, so `Sending to rewrite` is
-  never followed by silence.
-- The passthrough is transparent: it resolves the configured rewriter URL to
-  its chat-completions endpoint with exactly the daemon's rules (a URL with
+- With a rewriter configured, **lunarproxy rewrites the request itself**
+  before it reaches the daemon, and the daemon is always started with
+  `--clear-rewriter` so it cannot rewrite a second time. The transcript lives
+  in lunarproxy, so a daemon restart does not re-normalize history. The
+  rewrite stage is reported as `Rewrote: "Provide information about dogs
+  ... [214 chars]". Sending to remote model`; the first line reads
+  `... Sending to rewrite`. The visible prelude label is
+  `lunarproxy prompt rewrite`.
+- The transcript and an in-memory response cache live in lunarproxy. A
+  transcript cache hit (no rewriter HTTP call) is logged as
+  `Rewrote (cached): …`, so `Sending to rewrite` is never followed by
+  silence. A lunarproxy restart starts a fresh transcript and cache; the
+  first request may then re-normalize earlier turns, while subsequent daemon
+  restarts leave the transcript untouched.
+- The rewriter forwarder resolves the configured URL to its
+  chat-completions endpoint with the same rules the daemon used (a URL with
   no path gains `/v1`, a full `/chat/completions` URL is used as-is), calls
-  it directly — no environment proxies, no redirects, same timeouts as the
-  daemon's own rewriter transport — and forwards the response with framing
-  and hop-by-hop headers stripped so nothing is corrupted in transit. The
+  it directly — no environment proxies, no redirects, same timeouts — and
+  forwards the response with framing and hop-by-hop headers stripped. The
   `Rewrote:` preview unwraps the rewriter's `{"texts":[…]}` response
   contract. Rewrite-call failures are reported (`Rewrite call failed: …`)
   and the error passed through.
-- With no rewriter configured, startup passes `--clear-rewriter` to the
-  daemon profile so a stale rewriter address (e.g. a passthrough port from a
-  previous run, which is dead) can never linger and break requests.
 - Models reads are reported too (`Models request: served from cache (age …)`
   or a cold fetch), so a client retry that turns out to be a model-list
   fetch is visible.

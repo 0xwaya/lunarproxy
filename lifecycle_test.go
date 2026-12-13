@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/OpenAnonymity/oa-chat/oa-clientd/pkg/rewriter"
 )
 
 func TestPreviewOf(t *testing.T) {
@@ -80,6 +84,31 @@ func (c *lineCapture) reset() {
 	c.lines = nil
 }
 
+// fakeRewriter leaves the body unchanged and is used to exercise the
+// lifecycle's rewrite stage without a real rewriter.
+type fakeRewriter struct {
+	notice  *rewriter.Notice
+	err     error
+	mode    string
+	calls   int
+	rewrite func([]byte) ([]byte, *rewriter.Notice, error)
+}
+
+func (f *fakeRewriter) Rewrite(_ context.Context, body []byte) ([]byte, *rewriter.Notice, error) {
+	f.calls++
+	if f.rewrite != nil {
+		return f.rewrite(body)
+	}
+	return body, f.notice, f.err
+}
+func (f *fakeRewriter) NoticeMode() string {
+	if f.mode == "" {
+		return "reasoning"
+	}
+	return f.mode
+}
+func (f *fakeRewriter) Close() error { return nil }
+
 func TestRequestLifecycleStages(t *testing.T) {
 	old := stillWaitingAfter
 	stillWaitingAfter = 20 * time.Millisecond
@@ -108,7 +137,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 	}}
 
 	caps := &lineCapture{}
-	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(caps.say)))
+	srv := httptest.NewServer(requestLifecycle(rp, nil, lineSink(caps.say)))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -150,7 +179,7 @@ func TestRequestLifecycleStages(t *testing.T) {
 
 	// A rewriter configured changes the destination wording.
 	caps.reset()
-	rwSrv := httptest.NewServer(requestLifecycle(rp, true, lineSink(caps.say)))
+	rwSrv := httptest.NewServer(requestLifecycle(rp, &fakeRewriter{}, lineSink(caps.say)))
 	defer rwSrv.Close()
 	resp2, err := http.Post(rwSrv.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
@@ -209,7 +238,7 @@ func TestRequestLifecycleLocalErrorIsNotAModelResponse(t *testing.T) {
 	// because the daemon is unreachable.
 	srv := httptest.NewServer(requestLifecycle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamError(w, "dial failed")
-	}), false, caps.sinkLines(lines.say)))
+	}), nil, caps.sinkLines(lines.say)))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -269,58 +298,6 @@ func TestResponseMeterSkipsPreludeAndCountsAnswer(t *testing.T) {
 	}
 	if len(done) != 1 || done[0] != "Received response: [24 chars]" {
 		t.Errorf("final line = %q", done)
-	}
-}
-
-func TestResponseMeterPreludeCallback(t *testing.T) {
-	caps := &meterCapture{}
-	var texts []string
-	m := &responseMeter{sink: caps.sink(), onPrelude: func(got []string) { texts = append(texts, got...) }}
-	prelude := "data: " + `{"choices":[{"delta":{"reasoning_content":"[lunarproxy prompt rewrite — NOT target-model thinking]"}}],"lunarproxy_rewrite":{"texts":["Provide information about dogs."]}}` + "\n\n"
-	m.Observe([]byte(prelude), true)
-	m.Observe([]byte(prelude), true) // callback fires once
-	m.Finish()
-	if len(texts) != 1 || texts[0] != "Provide information about dogs." {
-		t.Fatalf("prelude texts = %q", texts)
-	}
-	if live, done := caps.snapshot(); len(live) != 0 || len(done) != 0 {
-		t.Fatalf("prelude was counted as a response: live=%q done=%q", live, done)
-	}
-}
-
-func TestRequestLifecycleLogsDaemonRewriteCache(t *testing.T) {
-	old := rewriteCalls.Load()
-	rewriteCalls.Store(0)
-	defer rewriteCalls.Store(old)
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"reasoning_content":"[lunarproxy prompt rewrite — NOT target-model thinking]"}}],"lunarproxy_rewrite":{"texts":["Provide information about dogs."]}}` + "\n\n"))
-		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n"))
-	}))
-	defer upstream.Close()
-	target, _ := url.Parse(upstream.URL)
-	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-		pr.SetURL(target)
-		pr.Out.Host = target.Host
-	}, FlushInterval: -1}
-	caps := &meterCapture{}
-	lines := &lineCapture{}
-	srv := httptest.NewServer(requestLifecycle(rp, true, caps.sinkLines(lines.say)))
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
-		strings.NewReader(`{"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-
-	got := lines.snapshot()
-	if len(got) != 2 || got[1] != `Rewrote (cached): "Provide information about dogs.". Sending to remote model` {
-		t.Fatalf("stage lines = %q", got)
 	}
 }
 
@@ -447,7 +424,7 @@ func TestRequestLifecycleCounterAndImmediateForward(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, true, caps.sink()))
+	srv := httptest.NewServer(requestLifecycle(rp, &fakeRewriter{}, caps.sink()))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -617,7 +594,7 @@ func TestRequestLifecyclePreservesStreaming(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
+	srv := httptest.NewServer(requestLifecycle(rp, nil, lineSink(func(string) {})))
 	defer srv.Close()
 
 	// POST, not GET: the lifecycle wrapper (and its flushing) only guards
@@ -689,7 +666,7 @@ func TestRequestLifecycleStopsKeepAliveOnPanic(t *testing.T) {
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("data: prelude\n\n"))
 		panic(http.ErrAbortHandler)
-	}), false, lineSink(func(string) {}))
+	}), nil, lineSink(func(string) {}))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
@@ -740,7 +717,7 @@ func TestRequestLifecycleSSEKeepAlive(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
+	srv := httptest.NewServer(requestLifecycle(rp, nil, lineSink(func(string) {})))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -787,7 +764,7 @@ func TestRequestLifecycleNoKeepAliveForJSON(t *testing.T) {
 		pr.SetURL(target)
 		pr.Out.Host = target.Host
 	}, FlushInterval: -1}
-	srv := httptest.NewServer(requestLifecycle(rp, false, lineSink(func(string) {})))
+	srv := httptest.NewServer(requestLifecycle(rp, nil, lineSink(func(string) {})))
 	defer srv.Close()
 
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
@@ -802,12 +779,181 @@ func TestRequestLifecycleNoKeepAliveForJSON(t *testing.T) {
 	}
 }
 
+func TestRewriterProxyDoesNotCacheInvalidResponse(t *testing.T) {
+	var calls atomic.Int32
+	real := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"not the contract"}}]}`))
+	}))
+	defer real.Close()
+
+	caps := &lineCapture{}
+	rpw, err := newRewriterProxy(real.URL, caps.say)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpw.Close()
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+rpw.Addr()+"/v1/chat/completions",
+			strings.NewReader(`{"messages":[{"role":"user","content":"dogs"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("invalid response was cached: calls=%d", calls.Load())
+	}
+	lines := caps.snapshot()
+	if len(lines) != 2 || !strings.Contains(lines[0], "invalid response") {
+		t.Fatalf("log lines = %q", lines)
+	}
+}
+
+func newFakeRewriterServer(t *testing.T, texts []string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content, _ := json.Marshal(map[string]any{"texts": texts})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": string(content)},
+			}},
+		})
+	}))
+}
+
+func TestRequestLifecycleRewritesAndEmitsPrelude(t *testing.T) {
+	rewriterSrv := newFakeRewriterServer(t, []string{"Provide information about dogs."})
+	defer rewriterSrv.Close()
+	caps := &meterCapture{}
+	lines := &lineCapture{}
+	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake"}, lines.say)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var daemonBody []byte
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		daemonBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: " + `{"choices":[{"delta":{"content":"Hello"}}]}` + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, st, caps.sinkLines(lines.say)))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"Tell me about dogs"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	text := string(body)
+	if !strings.Contains(text, "[lunarproxy prompt rewrite") || !strings.Contains(text, `"lunarproxy_rewrite"`) {
+		t.Errorf("missing rewrite prelude: %q", text)
+	}
+	if !strings.Contains(text, `"content":"Hello"`) {
+		t.Errorf("missing model response: %q", text)
+	}
+	if !bytes.Contains(daemonBody, []byte(`"content":"Provide information about dogs."`)) || bytes.Contains(daemonBody, []byte(`"content":"Tell me about dogs"`)) {
+		t.Errorf("daemon did not receive rewritten body: %s", daemonBody)
+	}
+	if got := lines.snapshot(); len(got) < 2 || !strings.HasPrefix(got[1], "Rewrote: ") {
+		t.Errorf("stage lines = %q", got)
+	}
+}
+
+func TestRequestLifecycleAnnotatesNonStreaming(t *testing.T) {
+	rewriterSrv := newFakeRewriterServer(t, []string{"Provide information about dogs."})
+	defer rewriterSrv.Close()
+	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}`))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}, FlushInterval: -1}
+	srv := httptest.NewServer(requestLifecycle(rp, st, &stageSink{Line: func(string) {}, Live: func(string) {}, Done: func(string) {}}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"Tell me about dogs"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(body, &payload) != nil {
+		t.Fatalf("invalid JSON: %s", body)
+	}
+	if _, ok := payload["lunarproxy_rewrite"]; !ok {
+		t.Errorf("missing rewrite metadata: %s", body)
+	}
+	if !bytes.Contains(body, []byte(`"content":"Hi"`)) {
+		t.Errorf("missing original response: %s", body)
+	}
+}
+
+func TestRequestLifecycleSkipsNonChatRewrite(t *testing.T) {
+	fake := &fakeRewriter{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"input":"x"}` {
+			t.Errorf("body changed: %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.Host = target.Host
+	}}
+	srv := httptest.NewServer(requestLifecycle(rp, fake, &stageSink{Line: func(string) {}, Live: func(string) {}, Done: func(string) {}}))
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/embeddings", "application/json", strings.NewReader(`{"input":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if fake.calls != 0 {
+		t.Fatalf("non-chat request was rewritten %d times", fake.calls)
+	}
+}
+
 func TestRewriterProxyCachesIdenticalRequests(t *testing.T) {
 	var calls atomic.Int32
 	real := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"texts\":[\"Provide information about dogs.\"]}"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"texts\":[\"Provide information about dogs.\"]}"}}]}`))
 	}))
 	defer real.Close()
 
@@ -835,26 +981,5 @@ func TestRewriterProxyCachesIdenticalRequests(t *testing.T) {
 	lines := caps.snapshot()
 	if len(lines) != 2 || !strings.HasPrefix(lines[0], "Rewrote: ") || !strings.HasPrefix(lines[1], "Rewrote (cached): ") {
 		t.Fatalf("cache log lines = %q", lines)
-	}
-}
-
-func TestServeRewriterPassthrough(t *testing.T) {
-	// Unconfigured: any stale rewriter setting (e.g. a dead passthrough
-	// address from a previous run) must be cleared from the daemon profile.
-	args, has, err := serveRewriterPassthrough(&Config{}, []string{"--relay-url="})
-	if err != nil || has {
-		t.Fatalf("unconfigured: err=%v has=%v", err, has)
-	}
-	if len(args) != 2 || args[0] != "--relay-url=" || args[1] != "--clear-rewriter" {
-		t.Fatalf("unconfigured args = %q", args)
-	}
-	// Configured: the daemon is handed the passthrough address plus model.
-	args, has, err = serveRewriterPassthrough(&Config{RewriterURL: "http://127.0.0.1:1", RewriterModel: "m"}, []string{"--relay-url="})
-	if err != nil || !has {
-		t.Fatalf("configured: err=%v has=%v", err, has)
-	}
-	if len(args) != 5 || args[1] != "--rewriter-url" || !strings.HasPrefix(args[2], "http://127.0.0.1:") ||
-		args[3] != "--rewriter-model" || args[4] != "m" {
-		t.Fatalf("configured args = %q", args)
 	}
 }

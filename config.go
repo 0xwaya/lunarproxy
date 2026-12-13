@@ -30,8 +30,11 @@ type Config struct {
 	ZKAPIConfigDir string `json:"zkapi_config_dir,omitempty"`
 	ZKAPIPort      int    `json:"zkapi_port,omitempty"`
 
-	RewriterURL   string `json:"rewriter_url,omitempty"`
-	RewriterModel string `json:"rewriter_model,omitempty"`
+	RewriterURL         string `json:"rewriter_url,omitempty"`
+	RewriterModel       string `json:"rewriter_model,omitempty"`
+	RewriterAPIKey      string `json:"rewriter_api_key,omitempty"`
+	RewriterNotice      string `json:"rewriter_notice,omitempty"`
+	RewriterInstruction string `json:"rewriter_instruction,omitempty"`
 
 	APIKey          string `json:"api_key,omitempty"`          // optional auth for lunarproxy's own API
 	TestnetPassword string `json:"testnet_password,omitempty"` // zkapi sepolia testnet password, passed to the daemon via env
@@ -153,6 +156,9 @@ func cmdConfig(args []string) error {
 	zkPort := fs.Int("zkapi-port", 0, "zkapi daemon port (default 8791)")
 	rewriterURL := fs.String("rewriter-url", "", "local LLM rewriter endpoint (OpenAI-compatible); 'none' clears")
 	rewriterModel := fs.String("rewriter-model", "", "rewriter model name")
+	rewriterAPIKey := fs.String("rewriter-api-key", "", "rewriter API key; 'none' clears")
+	rewriterNotice := fs.String("rewriter-notice", "", "rewriter preview: reasoning, metadata, or off")
+	rewriterInstruction := fs.String("rewriter-instruction-file", "", "custom rewriter instruction file; 'none' clears")
 	apiKey := fs.String("api-key", "", "require this Bearer key on lunarproxy's API; 'none' clears")
 	testnetPW := fs.String("testnet-password", "", "zkapi sepolia testnet password, set once; @file reads it from a file; 'none' clears")
 	envFile := fs.String("env-file", "", "optional env file sourced for the child daemons")
@@ -190,6 +196,26 @@ func cmdConfig(args []string) error {
 	set(&cfg.ZKAPIConfigDir, *zkDir, "zkapi-config-dir")
 	set(&cfg.RewriterURL, *rewriterURL, "rewriter-url")
 	set(&cfg.RewriterModel, *rewriterModel, "rewriter-model")
+	set(&cfg.RewriterAPIKey, *rewriterAPIKey, "rewriter-api-key")
+	if *rewriterNotice != "" {
+		switch *rewriterNotice {
+		case "reasoning", "metadata", "off":
+			cfg.RewriterNotice = *rewriterNotice
+		default:
+			return errors.New("--rewriter-notice must be reasoning, metadata, or off")
+		}
+	}
+	if *rewriterInstruction != "" {
+		if *rewriterInstruction == "none" {
+			cfg.RewriterInstruction = ""
+		} else {
+			raw, err := os.ReadFile(*rewriterInstruction)
+			if err != nil {
+				return fmt.Errorf("read rewriter instruction: %w", err)
+			}
+			cfg.RewriterInstruction = string(raw)
+		}
+	}
 	set(&cfg.APIKey, *apiKey, "api-key")
 	set(&cfg.EnvFile, *envFile, "env-file")
 	set(&cfg.ShadenetTokenFile, *snTokenFile, "shadenet-token-file")
@@ -259,7 +285,14 @@ func printStatus(cfg *Config) error {
 	fmt.Printf("zkapi:     %s reachable=%v (profile %s)\n", zkAddr, tcpReachable(zkAddr), cfg.ZKAPIConfigDir)
 	fmt.Printf("lunarproxy: %s reachable=%v\n", cfg.Listen, tcpReachable(cfg.Listen))
 	if cfg.RewriterURL != "" {
-		fmt.Printf("rewriter:  %s (%s)\n", cfg.RewriterURL, cfg.RewriterModel)
+		notice := cfg.RewriterNotice
+		if notice == "" {
+			notice = "reasoning"
+		}
+		fmt.Printf("rewriter:  %s (%s, %s)\n", cfg.RewriterURL, cfg.RewriterModel, notice)
+		if cfg.RewriterAPIKey != "" {
+			fmt.Println("rewriter API key: [redacted]")
+		}
 	} else {
 		fmt.Println("rewriter:  not configured")
 	}

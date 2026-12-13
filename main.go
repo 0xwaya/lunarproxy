@@ -4,7 +4,7 @@
 //   - zkapi:      the zkapi-clientd daemon (private-ETH-paid inference)
 //   - transport:  Tor (system daemon, reachability-checked) or ShadeNet
 //     (local CONNECT proxy, spawned or reused)
-//   - rewriter:   an optional local LLM endpoint passed through to zkapi
+//   - rewriter:   an optional local LLM endpoint called directly by lunarproxy
 //
 // lunarproxy supervises the daemons, offers a uniform deposit CLI for the
 // zkAPI private balance and the ShadeNet membership stake, and proxies its

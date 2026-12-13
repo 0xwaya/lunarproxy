@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/OpenAnonymity/oa-chat/oa-clientd/pkg/rewriter"
 )
 
 // stillWaitingAfter is the interval between "Still waiting..." ticks. A
@@ -41,9 +44,8 @@ var (
 
 const sseKeepAliveComment = ": keep-alive\n\n"
 
-// rewriteCalls counts rewriter HTTP calls seen by the passthrough. A request
-// whose daemon-side transcript cache answers makes no such call; the prelude
-// it still emits is then reported as a cached rewrite.
+// rewriteCalls counts rewriter HTTP calls seen by the forwarder. A transcript
+// cache hit makes no such call, so the state can report it as cached.
 var rewriteCalls atomic.Int64
 
 // stageSink receives the console's stage output. Line prints a
@@ -208,17 +210,15 @@ func contentText(raw json.RawMessage) string {
 }
 
 // responseMeter turns a proxied response body into a running response-text
-// count. The daemon's local rewrite prelude is a reasoning_content delta
-// (carrying a zkapi_rewrite or lunarproxy_rewrite marker) and arrives before
-// any target response exists, so it must not start "Received response".
+// count. The local rewrite prelude is a reasoning_content delta (carrying a
+// zkapi_rewrite or lunarproxy_rewrite marker) and arrives before any target
+// response exists, so it must not start "Received response".
 // Target-model reasoning and tool-call text are real server output and count
 // toward the total.
 type responseMeter struct {
-	sink      *stageSink
-	onStart   func()
-	onPrelude func([]string)
+	sink    *stageSink
+	onStart func()
 
-	preludeOnce  sync.Once
 	modeSet      bool
 	sse          bool
 	buf          []byte // SSE event bytes, or the non-SSE JSON body
@@ -261,34 +261,6 @@ func looksLikeSSE(buf []byte) bool {
 		}
 	}
 	return false
-}
-
-// notePrelude reports the daemon's rewrite preview metadata once. The
-// prelude is emitted for fresh and cached rewrites alike; the caller uses
-// the rewrite-call counter to tell them apart.
-func (m *responseMeter) notePrelude(raw []byte) {
-	if m.onPrelude == nil {
-		return
-	}
-	m.preludeOnce.Do(func() {
-		var payload map[string]json.RawMessage
-		if json.Unmarshal(raw, &payload) != nil {
-			return
-		}
-		for _, key := range []string{"lunarproxy_rewrite", "zkapi_rewrite"} {
-			metadata, ok := payload[key]
-			if !ok {
-				continue
-			}
-			var notice struct {
-				Texts []string `json:"texts"`
-			}
-			if json.Unmarshal(metadata, &notice) == nil && len(notice.Texts) > 0 {
-				m.onPrelude(notice.Texts)
-				return
-			}
-		}
-	})
 }
 
 // Observe accounts for forwarded response bytes. It is called after the
@@ -378,7 +350,6 @@ func (m *responseMeter) consumeSSEEvent(raw []byte) bool {
 	if data == "" || data == "[DONE]" {
 		return false
 	}
-	m.notePrelude([]byte(data))
 	chars, activity := responseJSONText([]byte(data))
 	if !activity {
 		return false
@@ -406,7 +377,6 @@ func sseEventData(raw []byte) string {
 // observeJSON handles a non-streaming response. Most arrive in one write and
 // are counted immediately; a split body is counted once it becomes valid.
 func (m *responseMeter) observeJSON() {
-	m.notePrelude(m.buf)
 	if chars, activity := responseJSONText(m.buf); activity {
 		m.chars = chars
 		m.report()
@@ -479,9 +449,9 @@ func functionCallText(raw json.RawMessage) (int, bool) {
 	return utf8.RuneCountInString(call.Name) + utf8.RuneCountInString(call.Arguments), true
 }
 
-// isRewriteNotice recognizes the daemon's local rewrite prelude even when
-// its zkapi_rewrite/lunarproxy_rewrite marker is absent. It is not
-// target-model output.
+// isRewriteNotice recognizes the local rewrite prelude even when its
+// zkapi_rewrite/lunarproxy_rewrite marker is absent. It is not target-model
+// output.
 func isRewriteNotice(text string) bool {
 	return strings.Contains(text, "[zkapi prompt rewrite") ||
 		strings.Contains(text, "[lunarproxy prompt rewrite") ||
@@ -491,8 +461,8 @@ func isRewriteNotice(text string) bool {
 // responseJSONText extracts response text from a chat/completions payload:
 // answer content, target-model reasoning, and tool-call names/arguments.
 // Streaming deltas, non-streaming messages and legacy completion text are
-// supported. The daemon's local rewrite prelude is metadata, not response
-// output, so its reasoning is excluded.
+// supported. The local rewrite prelude is metadata, not response output,
+// so its reasoning is excluded.
 func responseJSONText(raw []byte) (chars int, activity bool) {
 	var payload struct {
 		Choices []struct {
@@ -583,26 +553,58 @@ func errorMessage(raw json.RawMessage) string {
 	return ""
 }
 
+var errRewriteTooLarge = errors.New("request body too large to rewrite")
+
+func rewriteErrorSummary(err error) string {
+	if errors.Is(err, rewriter.ErrFailed) {
+		return rewriter.ErrFailed.Error()
+	}
+	if errors.Is(err, errRewriteTooLarge) {
+		return "request body is too large"
+	}
+	return "rewriter call failed"
+}
+
 // requestLifecycle reports the main stages of each POST under /v1: receipt
 // with a preview and the destination (rewrite or remote model), "Still
 // waiting..." ticks until the real response starts, and a live
-// "Received response: [N chars]" counter. The daemon's local rewrite prelude
-// is not the response, so it never starts the counter. GETs (the cached
-// /v1/models included) are not reported here.
-func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http.Handler {
+// "Received response: [N chars]" counter. The rewrite prelude is not the
+// response, so it never starts the counter. GETs (the cached /v1/models
+// included) are not reported here.
+func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.ContentLength > maxTeeBody {
+		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
 		}
-		body, err := io.ReadAll(r.Body)
+		hasRewriter := rw != nil
+		if !hasRewriter && r.ContentLength > maxTeeBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		var body []byte
+		var err error
+		if hasRewriter {
+			body, err = io.ReadAll(io.LimitReader(r.Body, maxTeeBody+1))
+			if err == nil && len(body) > maxTeeBody {
+				err = errRewriteTooLarge
+			}
+		} else {
+			body, err = io.ReadAll(r.Body)
+		}
 		_ = r.Body.Close()
 		if err != nil {
+			if hasRewriter {
+				sink.Line("Rewrite failed: request body could not be read")
+				writeRewriteError(w, err)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
+		rewrite := hasRewriter && hasMessages(body)
 		destination := "remote model"
-		if hasRewriter {
+		if rewrite {
 			destination = "rewrite"
 		}
 		preview := "[" + strconv.Itoa(len(body)) + " bytes]"
@@ -610,11 +612,23 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 			preview = previewOf(text)
 		}
 		sink.Line(fmt.Sprintf("Request received: %q. Sending to %s", preview, destination))
+
+		streaming := requestStream(body)
+		var notice *rewriter.Notice
+		if rewrite {
+			rewritten, n, rerr := rw.Rewrite(r.Context(), body)
+			if rerr != nil {
+				sink.Line("Rewrite failed: " + rewriteErrorSummary(rerr))
+				writeRewriteError(w, rerr)
+				return
+			}
+			body = rewritten
+			notice = n
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 
 		start := time.Now()
-		rewriteCallsAtStart := rewriteCalls.Load()
 		firstResp := make(chan struct{})
 		done := make(chan struct{})
 		defer close(done)
@@ -639,15 +653,24 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 		meter := &responseMeter{sink: sink, onStart: func() {
 			firstOnce.Do(func() { close(firstResp) })
 		}}
-		if hasRewriter {
-			meter.onPrelude = func(texts []string) {
-				if rewriteCalls.Load() != rewriteCallsAtStart {
-					return // the passthrough already logged this rewrite
-				}
-				sink.Line(fmt.Sprintf("Rewrote (cached): %q. Sending to remote model", previewOf(strings.Join(texts, " "))))
-			}
+		mode := "off"
+		if rewrite {
+			mode = rw.NoticeMode()
 		}
-		lw := &firstWriteWriter{ResponseWriter: w, meter: meter}
+		emitPrelude := rewrite && streaming && notice != nil && mode != "off"
+		var lw *firstWriteWriter
+		var guard *streamGuard
+		var capture *captureWriter
+		switch {
+		case rewrite && !streaming && notice != nil && mode != "off":
+			capture = newCaptureWriter()
+			lw = &firstWriteWriter{ResponseWriter: capture, meter: meter}
+		case emitPrelude:
+			guard = newStreamGuard(w)
+			lw = &firstWriteWriter{ResponseWriter: guard, meter: meter}
+		default:
+			lw = &firstWriteWriter{ResponseWriter: w, meter: meter}
+		}
 
 		// The reverse proxy aborts a failed response copy with
 		// panic(http.ErrAbortHandler), which skips ordinary post-handler
@@ -669,7 +692,18 @@ func requestLifecycle(next http.Handler, hasRewriter bool, sink *stageSink) http
 			watchdogWG.Wait()
 			meter.Finish()
 		}()
+		if emitPrelude {
+			if err := writeRewritePrelude(lw, requestModel(body), mode, notice); err != nil {
+				return
+			}
+		}
 		next.ServeHTTP(lw, r)
+		if guard != nil && guard.failed {
+			guard.writeError(w)
+		}
+		if capture != nil {
+			capture.finish(w, notice, mode)
+		}
 		if lw.isLocalError() {
 			sink.Line("No response: the zkapi daemon is unavailable")
 		}
@@ -841,12 +875,11 @@ func (c *rewriteCache) put(key [32]byte, entry cachedRewrite) {
 	}
 }
 
-// rewriterProxy sits between the zkapi daemon and the real rewriter endpoint:
-// lunarproxy hands the daemon its own loopback address as --rewriter-url, so
-// every rewrite call passes through here. That makes the rewritten prompt
-// observable for the stage report while the real rewriter still does all the
-// work; responses are forwarded byte-for-byte. Identical requests are cached
-// so a daemon restart cannot re-paraphrase earlier turns differently.
+// rewriterProxy is lunarproxy's loopback forwarder to the real rewriter.
+// The transcript calls it for each user turn that needs normalization; it
+// makes the rewritten prompt observable for the stage report, forwards to
+// the real endpoint, and caches identical requests so a daemon restart
+// cannot re-paraphrase earlier turns differently.
 type rewriterProxy struct {
 	endpoint string // the real rewriter's chat-completions endpoint
 	say      func(string)
@@ -856,11 +889,10 @@ type rewriterProxy struct {
 }
 
 // rewriterEndpoint resolves a configured rewriter URL to its chat-completions
-// endpoint using exactly the rules the zkapi daemon's rewriter applies, so
-// the passthrough forwards to the same place the daemon would have called
-// directly: a URL already ending in /chat/completions is used as-is, a URL
-// without a path gains /v1 (http://host:8012 -> http://host:8012/v1/
-// chat/completions), and a URL with any other path keeps it.
+// endpoint using the same rules the daemon's rewriter used: a URL already
+// ending in /chat/completions is used as-is, a URL without a path gains /v1
+// (http://host:8012 -> http://host:8012/v1/chat/completions), and a URL with
+// any other path keeps it.
 func rewriterEndpoint(rawURL string) string {
 	endpoint := strings.TrimRight(rawURL, "/")
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
@@ -873,9 +905,9 @@ func rewriterEndpoint(rawURL string) string {
 	return endpoint
 }
 
-// newRewriterProxy starts the passthrough on a free loopback port. The daemon
-// is handed this address (no path) and calls /v1/chat/completions on it; the
-// passthrough forwards to the endpoint resolved from the configured URL.
+// newRewriterProxy starts the forwarder on a free loopback port. The
+// transcript calls /v1/chat/completions on it; the forwarder relays to the
+// endpoint resolved from the configured URL.
 func newRewriterProxy(rawURL string, say func(string)) (*rewriterProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -886,11 +918,9 @@ func newRewriterProxy(rawURL string, say func(string)) (*rewriterProxy, error) {
 	return rp, nil
 }
 
-// directRewriterClient mirrors the daemon's own rewriter transport: direct,
-// cookie-free, environment-proxy-free, no redirects, same timeouts. The
-// passthrough must not add proxy handling the daemon deliberately excludes
-// (http.DefaultClient would honour HTTP_PROXY/ALL_PROXY from lunarproxy's
-// environment and could not reach a loopback rewriter through it).
+// directRewriterClient is direct, cookie-free, environment-proxy-free, with
+// no redirects and bounded timeouts. It must not honour HTTP_PROXY/ALL_PROXY:
+// the rewriter is a local service and a proxy would break loopback access.
 func directRewriterClient() *http.Client {
 	tr := &http.Transport{
 		Proxy:                  nil,
@@ -904,7 +934,7 @@ func directRewriterClient() *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// forwardSkipHeaders are response headers the passthrough must not copy:
+// forwardSkipHeaders are response headers the forwarder must not copy:
 // hop-by-hop headers plus the framing headers Go's server manages itself.
 // Copying upstream Transfer-Encoding or Content-Length (or a gzip
 // Content-Encoding whose body the transport already decoded) can corrupt the
@@ -921,10 +951,10 @@ var forwardSkipHeaders = map[string]bool{
 	"Content-Length":      true,
 }
 
-// Addr is the loopback address the daemon should call for rewrites.
+// Addr is the loopback address the transcript calls for rewrites.
 func (rp *rewriterProxy) Addr() string { return rp.ln.Addr().String() }
 
-// Close stops the listener.
+// Close stops the forwarder listener.
 func (rp *rewriterProxy) Close() { _ = rp.ln.Close() }
 
 func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -963,6 +993,11 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode/100 == 2 {
+		if !validRewriterResponse(respBody) {
+			rp.say("Rewrite call failed: invalid response")
+			rp.writeResponse(w, resp.StatusCode, resp.Header, respBody)
+			return
+		}
 		rp.cache.put(key, cachedRewrite{status: resp.StatusCode, header: resp.Header.Clone(), body: append([]byte(nil), respBody...)})
 	}
 	rp.logRewrite(resp.StatusCode, respBody, false)
@@ -977,6 +1012,38 @@ func (rp *rewriterProxy) cacheKey(body []byte) [32]byte {
 	var key [32]byte
 	copy(key[:], h.Sum(nil))
 	return key
+}
+
+// validRewriterResponse reports whether body satisfies the rewriter
+// contract. Only these responses are safe to cache and replay.
+func validRewriterResponse(body []byte) bool {
+	var result struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   string          `json:"content"`
+				ToolCalls json.RawMessage `json:"tool_calls"`
+				Refusal   string          `json:"refusal"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(body, &result) != nil || len(result.Choices) != 1 {
+		return false
+	}
+	choice := result.Choices[0]
+	if choice.FinishReason != "stop" || choice.Message.Refusal != "" ||
+		(len(choice.Message.ToolCalls) != 0 && string(choice.Message.ToolCalls) != "null" && string(choice.Message.ToolCalls) != "[]") {
+		return false
+	}
+	var output struct {
+		Texts []string `json:"texts"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(choice.Message.Content))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&output) != nil || decoder.Decode(new(any)) != io.EOF || len(output.Texts) == 0 {
+		return false
+	}
+	return true
 }
 
 func (rp *rewriterProxy) logRewrite(status int, body []byte, cached bool) {
@@ -1040,26 +1107,3 @@ func chatChoiceContent(body []byte) string {
 
 // ensure rewriterProxy is an http.Handler.
 var _ http.Handler = (*rewriterProxy)(nil)
-
-// serveRewriterPassthrough wires the rewriter passthrough into the daemon's
-// relay arguments: the daemon gets lunarproxy's loopback address instead of
-// the real endpoint. Returns whether a rewriter is configured.
-func serveRewriterPassthrough(cfg *Config, relayArgs []string) ([]string, bool, error) {
-	if cfg.RewriterURL == "" {
-		// Clear any rewriter setting left in the profile — notably a
-		// passthrough address from a previous lunarproxy run, which is dead
-		// now — so the daemon does not keep rewriting through it. An empty
-		// --rewriter-url is rejected by the daemon's config command;
-		// --clear-rewriter is the supported way to disable.
-		return append(relayArgs, "--clear-rewriter"), false, nil
-	}
-	rpw, err := newRewriterProxy(cfg.RewriterURL, say)
-	if err != nil {
-		return relayArgs, false, fmt.Errorf("rewriter passthrough: %w", err)
-	}
-	relayArgs = append(relayArgs, "--rewriter-url", "http://"+rpw.Addr())
-	if cfg.RewriterModel != "" {
-		relayArgs = append(relayArgs, "--rewriter-model", cfg.RewriterModel)
-	}
-	return relayArgs, true, nil
-}

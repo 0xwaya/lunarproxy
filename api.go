@@ -21,7 +21,7 @@ import (
 // component state. The models cache is owned by the caller (cmdStart warms it
 // from process start); serveAPI only registers its route. It returns a stop
 // function that shuts the listener down.
-func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, hasRewriter bool) (func(), error) {
+func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, rewriter requestRewriter) (func(), error) {
 	target, err := url.Parse("http://" + zkAddr)
 	if err != nil {
 		return nil, err
@@ -59,7 +59,7 @@ func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, hasRewriter bool) (
 		}
 		_ = json.NewEncoder(w).Encode(state)
 	})
-	mux.Handle("/v1/", withAuth(requestLifecycle(rp, hasRewriter, stdoutSink()), apiKey))
+	mux.Handle("/v1/", withAuth(requestLifecycle(rp, rewriter, stdoutSink()), apiKey))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)

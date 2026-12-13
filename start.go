@@ -139,13 +139,9 @@ func cmdStart(args []string) error {
 	case "direct":
 		relayArgs = append(relayArgs, "--relay-url=")
 	}
-	// With a rewriter configured, the daemon's rewrite calls are routed
-	// through lunarproxy's loopback passthrough so each rewrite is a reported
-	// stage; the real endpoint still does the work.
-	relayArgs, hasRewriter, err := serveRewriterPassthrough(cfg, relayArgs)
-	if err != nil {
-		return err
-	}
+	// Rewriting now lives in lunarproxy. Always clear any rewriter left in
+	// the daemon profile so it cannot rewrite a second time.
+	relayArgs = append(relayArgs, "--clear-rewriter")
 	if len(relayArgs) > 0 {
 		apply := exec.Command(bin, append([]string{"--config-dir", cfg.ZKAPIConfigDir, "config"}, relayArgs...)...)
 		apply.Env = env
@@ -173,13 +169,27 @@ func cmdStart(args []string) error {
 		}
 	}
 
-	// 4. lunarproxy's own OpenAI-compatible API.
-	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc, hasRewriter)
+	// 4. lunarproxy's own OpenAI-compatible API. The rewriter transcript
+	// lives here; the daemon only sees normalized text.
+	rewriter, err := newRewriterState(cfg)
 	if err != nil {
 		stopAll(zkChild, transportChild)
 		return err
 	}
-	registerAPIStop(stopAPI)
+	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc, rewriter)
+	if err != nil {
+		if rewriter != nil {
+			_ = rewriter.Close()
+		}
+		stopAll(zkChild, transportChild)
+		return err
+	}
+	registerAPIStop(func() {
+		stopAPI()
+		if rewriter != nil {
+			_ = rewriter.Close()
+		}
+	})
 	fmt.Printf("lunarproxy: OpenAI-compatible API on http://%s/v1 (Ctrl-C stops everything; a second Ctrl-C force-quits)\n", cfg.Listen)
 
 	// 5. Supervise until interrupted. A crashed child is reaped as a process
