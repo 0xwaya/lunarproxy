@@ -86,6 +86,7 @@ Usage:
                                    Interruptible and resumable at every stage.
   lunarproxy start                 start (or reuse) the transport daemon and the zkapi
                                    daemon, wait for readiness and serve the OpenAI API.
+                                   A missing/incomplete config starts the setup wizard.
                                    Ctrl-C stops everything cleanly.
   lunarproxy version
 

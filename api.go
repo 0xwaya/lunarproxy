@@ -21,21 +21,31 @@ import (
 // component state. The models cache is owned by the caller (cmdStart warms it
 // from process start); serveAPI only registers its route. It returns a stop
 // function that shuts the listener down.
-func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, rewriter requestRewriter) (func(), error) {
-	target, err := url.Parse("http://" + zkAddr)
-	if err != nil {
-		return nil, err
-	}
+type apiBackend struct {
+	target      *url.URL
+	transport   http.RoundTripper
+	upstreamKey string
+	name        string
+	healthAddr  string
+}
+
+func serveAPI(listen string, backend apiBackend, apiKey string, mc *modelCache, rewriter requestRewriter) (func(), error) {
+	target := backend.target
 	rp := &httputil.ReverseProxy{
+		Transport: backend.transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			// The zkapi daemon accepts only requests whose Host matches its
-			// listen address (its local-connection check).
+			// listen address (its local-connection check); direct endpoints
+			// get their own host.
 			pr.Out.Host = target.Host
+			if backend.upstreamKey != "" {
+				pr.Out.Header.Set("Authorization", "Bearer "+backend.upstreamKey)
+			}
 		},
 		FlushInterval: -1, // stream SSE chunks immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, perr error) {
-			upstreamError(w, perr.Error())
+			upstreamError(w, backend.name, perr.Error())
 		},
 	}
 	mux := http.NewServeMux()
@@ -48,7 +58,11 @@ func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, rewriter requestRew
 		w.Header().Set("Content-Type", "application/json")
 		state := map[string]any{
 			"lunarproxy": "ok",
-			"zkapi":      boolState(tcpReachable(zkAddr)),
+		}
+		if backend.healthAddr == "" {
+			state["zkapi"] = "direct"
+		} else {
+			state["zkapi"] = boolState(tcpReachable(backend.healthAddr))
 		}
 		if cfg, _, cerr := loadConfig(); cerr == nil && cfg.Transport == "shadenet" {
 			state["transport"] = map[string]any{"kind": "shadenet", "reachable": tcpReachable(cfg.ShadenetAddr)}
@@ -84,17 +98,20 @@ func serveAPI(listen, zkAddr, apiKey string, mc *modelCache, rewriter requestRew
 }
 
 // upstreamError writes the proxy's standard 502 JSON shape.
-func upstreamError(w http.ResponseWriter, detail string) {
+func upstreamError(w http.ResponseWriter, upstream, detail string) {
 	// Tell the lifecycle wrapper this is our own error, not a response from
 	// the daemon, so it is never counted as model output.
 	if marker, ok := w.(interface{ MarkLocalError() }); ok {
 		marker.MarkLocalError()
 	}
+	if upstream == "" {
+		upstream = "zkapi daemon"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadGateway)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]string{
-			"message": "the zkapi daemon is unreachable: " + detail,
+			"message": "the " + upstream + " is unreachable: " + detail,
 			"type":    "lunarproxy_upstream_unavailable",
 		},
 	})
@@ -128,8 +145,11 @@ func modelsCachePath() string {
 // evicts the cached body: a stale list beats a 502, and the next kick tries
 // again (including while the daemon restarts).
 type modelCache struct {
-	zkURL string // the daemon's base URL, e.g. http://127.0.0.1:8787
-	path  string // persisted snapshot location ("" disables persistence)
+	zkURL        string       // upstream base URL, e.g. http://127.0.0.1:8787
+	path         string       // persisted snapshot location ("" disables persistence)
+	client       *http.Client // optional transport for direct mode
+	apiKey       string       // optional upstream bearer key for direct mode
+	upstreamName string       // human-readable upstream for errors
 
 	mu        sync.Mutex
 	body      []byte
@@ -159,7 +179,7 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 				if verbose {
 					fmt.Println("lunarproxy: /v1/models cold fetch failed:", err)
 				}
-				upstreamError(w, err.Error())
+				upstreamError(w, mc.upstreamName, err.Error())
 				return
 			}
 			if f.status != http.StatusOK {
@@ -245,7 +265,14 @@ func (mc *modelCache) fetch(ctx context.Context) (modelsFetch, error) {
 	if err != nil {
 		return modelsFetch{}, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	if mc.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+mc.apiKey)
+	}
+	client := mc.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return modelsFetch{}, err
 	}

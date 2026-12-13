@@ -17,9 +17,24 @@ import (
 )
 
 func cmdStart(args []string) error {
-	cfg, _, err := loadConfig()
+	cfg, path, err := loadConfig()
 	if err != nil {
-		return err
+		if !stdinIsTTY() {
+			return err
+		}
+		fmt.Printf("Configuration could not be read: %v\n", err)
+		if !askYesNo("Would you like to create a new configuration?", true) {
+			return err
+		}
+		cfg = &Config{}
+		if err := runSetupWizard(cfg, path); err != nil {
+			return err
+		}
+	} else {
+		cfg, err = ensureConfigured(cfg, path)
+		if err != nil {
+			return err
+		}
 	}
 	instanceLock, err := acquireInstanceLock(cfg)
 	if err != nil {
@@ -32,33 +47,29 @@ func cmdStart(args []string) error {
 	if cfg.Transport == "" {
 		return errors.New("no transport configured; run lunarproxy config --transport tor|shadenet|direct")
 	}
-	if cfg.ZKAPIConfigDir == "" {
-		return errors.New("no zkapi profile configured; run lunarproxy config --zkapi-config-dir DIR")
-	}
-	bin, err := cfg.zkapiBinary()
-	if err != nil {
-		return err
+	directMode := cfg.ZKAPIMode == "none"
+	var bin, zkAddr string
+	if !directMode {
+		if cfg.ZKAPIConfigDir == "" {
+			return errors.New("no zkapi profile configured; run lunarproxy config --zkapi-config-dir DIR")
+		}
+		bin, err = cfg.zkapiBinary()
+		if err != nil {
+			return err
+		}
+		zkAddr = fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort())
 	}
 	// One env for all children below. It carries the configured testnet
 	// password (OA_ZKAPI_TESTNET_PASSWORD) for the zkapi children; the shadenet
-	// proxy and apply children ignore the variable.
+	// proxy and apply children ignore the variable. Direct-API mode does not
+	// need zkapi's environment.
 	env, err := cfg.zkapiEnv()
+	if directMode {
+		env, err = childEnv(cfg.EnvFile)
+	}
 	if err != nil {
 		return err
 	}
-
-	zkAddr := fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort())
-
-	// The models cache is accessed from process start, not from the first
-	// client request: load the persisted snapshot (served even while the
-	// daemon warms) and begin fetching in the background. The daemon may not
-	// be up yet — shadenet admission and the companion's startup take a
-	// while — so a failed attempt retries every 30s until the cache holds a
-	// fresh list; by the time the API binds, /v1/models already answers
-	// from cache.
-	mc := &modelCache{zkURL: "http://" + zkAddr, path: modelsCachePath()}
-	mc.loadPersisted()
-	mc.kick()
 
 	// The shutdown handler goes in FIRST: Ctrl-C at any phase — proxy
 	// bootstrap, daemon readiness, setup prompts, the supervision loop —
@@ -121,28 +132,35 @@ func cmdStart(args []string) error {
 		return fmt.Errorf("unknown transport %q", cfg.Transport)
 	}
 
-	// 2. Apply the transport and rewriter settings to the zkapi profile.
-	relayArgs := []string{}
-	switch cfg.Transport {
-	case "tor":
-		relayArgs = append(relayArgs, "--relay-url", "tor://"+cfg.TorAddr)
-	case "shadenet":
-		relayArgs = append(relayArgs, "--relay-url", "shadenet://"+cfg.ShadenetAddr)
-		token, err := cfg.resolveToken("")
-		if err != nil {
-			return err
+	var zkChild *supervisedChild
+	if !directMode {
+		// 2. Apply the transport settings to the zkapi profile.
+		relayArgs := []string{}
+		switch cfg.Transport {
+		case "tor":
+			relayArgs = append(relayArgs, "--relay-url", "tor://"+cfg.TorAddr)
+		case "shadenet":
+			relayArgs = append(relayArgs, "--relay-url", "shadenet://"+cfg.ShadenetAddr)
+			token, err := cfg.resolveToken("")
+			if err != nil {
+				return err
+			}
+			if token == "" {
+				return errors.New("shadenet transport needs a token; run lunarproxy config --shadenet-token @FILE")
+			}
+			relayArgs = append(relayArgs, "--shadenet-token", token)
+		case "direct":
+			relayArgs = append(relayArgs, "--relay-url=")
 		}
-		if token == "" {
-			return errors.New("shadenet transport needs a token; run lunarproxy config --shadenet-token @FILE")
+		switch cfg.ZKAPIMode {
+		case "testnet":
+			relayArgs = append(relayArgs, "--network", "sepolia")
+		case "mainnet":
+			relayArgs = append(relayArgs, "--network", "mainnet")
 		}
-		relayArgs = append(relayArgs, "--shadenet-token", token)
-	case "direct":
-		relayArgs = append(relayArgs, "--relay-url=")
-	}
-	// Rewriting now lives in lunarproxy. Older daemons may still have a
-	// rewriter in their profile, so ask them to clear it; newer daemons have
-	// no such flag and are retried without it.
-	if len(relayArgs) > 0 {
+		// Rewriting now lives in lunarproxy. Older daemons may still have a
+		// rewriter in their profile, so ask them to clear it; newer daemons
+		// have no such flag and are retried without it.
 		runApply := func(args []string) ([]byte, error) {
 			apply := exec.Command(bin, append([]string{"--config-dir", cfg.ZKAPIConfigDir, "config"}, args...)...)
 			apply.Env = env
@@ -161,20 +179,19 @@ func cmdStart(args []string) error {
 			return fmt.Errorf("applying settings to the zkapi profile failed: %w%s", err, tailNote(splitLines(string(out))))
 		}
 		fmt.Println("zkapi profile updated (transport" + rewriteNote(cfg) + ")")
-	}
 
-	// 3. zkapi daemon: reuse a running one, otherwise start and wait for
-	// readiness (printing deposit banners if the balance is short; running
-	// the interactive setup once if the profile needs it).
-	var zkChild *supervisedChild
-	if tcpReachable(zkAddr) {
-		fmt.Printf("zkapi: reusing the running daemon at %s\n", zkAddr)
-	} else {
-		_ = reapChildPIDFile(zkapiPIDFile(cfg), bin)
-		zkChild, err = startZKAPIDaemon(bin, cfg, env, zkAddr)
-		if err != nil {
-			stopAll(nil, transportChild)
-			return err
+		// 3. zkapi daemon: reuse a running one, otherwise start and wait for
+		// readiness (printing deposit banners if the balance is short; running
+		// the interactive setup once if the profile needs it).
+		if tcpReachable(zkAddr) {
+			fmt.Printf("zkapi: reusing the running daemon at %s\n", zkAddr)
+		} else {
+			_ = reapChildPIDFile(zkapiPIDFile(cfg), bin)
+			zkChild, err = startZKAPIDaemon(bin, cfg, env, zkAddr)
+			if err != nil {
+				stopAll(nil, transportChild)
+				return err
+			}
 		}
 	}
 
@@ -185,7 +202,53 @@ func cmdStart(args []string) error {
 		stopAll(zkChild, transportChild)
 		return err
 	}
-	stopAPI, err := serveAPI(cfg.Listen, zkAddr, cfg.APIKey, mc, rewriter)
+	var backend apiBackend
+	var mc *modelCache
+	if directMode {
+		target, err := parseDirectAPIURL(cfg.DirectAPIURL)
+		if err != nil {
+			if rewriter != nil {
+				_ = rewriter.Close()
+			}
+			stopAll(zkChild, transportChild)
+			return err
+		}
+		transport, err := directTransport(cfg)
+		if err != nil {
+			if rewriter != nil {
+				_ = rewriter.Close()
+			}
+			stopAll(zkChild, transportChild)
+			return err
+		}
+		mc = &modelCache{
+			zkURL:        directBaseURL(cfg.DirectAPIURL),
+			path:         modelsCachePath(),
+			client:       &http.Client{Transport: transport},
+			apiKey:       cfg.DirectAPIKey,
+			upstreamName: "direct API endpoint",
+		}
+		backend = apiBackend{
+			target:      target,
+			transport:   transport,
+			upstreamKey: cfg.DirectAPIKey,
+			name:        "direct API endpoint",
+		}
+	} else {
+		target, err := parseDirectAPIURL("http://" + zkAddr)
+		if err != nil {
+			if rewriter != nil {
+				_ = rewriter.Close()
+			}
+			stopAll(zkChild, transportChild)
+			return err
+		}
+		mc = &modelCache{zkURL: "http://" + zkAddr, path: modelsCachePath(), upstreamName: "zkapi daemon"}
+		backend = apiBackend{target: target, name: "zkapi daemon", healthAddr: zkAddr}
+	}
+	mc.loadPersisted()
+	mc.kick()
+	stopAPI, err := serveAPI(cfg.Listen, backend, cfg.APIKey, mc, rewriter)
 	if err != nil {
 		if rewriter != nil {
 			_ = rewriter.Close()
@@ -200,7 +263,6 @@ func cmdStart(args []string) error {
 		}
 	})
 	fmt.Printf("lunarproxy: OpenAI-compatible API on http://%s/v1 (Ctrl-C stops everything; a second Ctrl-C force-quits)\n", cfg.Listen)
-
 	// 5. Supervise until interrupted. A crashed child is reaped as a process
 	// group (so orphaned grandchildren cannot survive), then restarted with
 	// capped exponential backoff. The restart budget resets after a healthy

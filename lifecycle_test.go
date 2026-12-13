@@ -237,7 +237,7 @@ func TestRequestLifecycleLocalErrorIsNotAModelResponse(t *testing.T) {
 	// Simulate the reverse proxy's ErrorHandler: lunarproxy itself answers
 	// because the daemon is unreachable.
 	srv := httptest.NewServer(requestLifecycle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamError(w, "dial failed")
+		upstreamError(w, "zkapi daemon", "dial failed")
 	}), nil, caps.sinkLines(lines.say)))
 	defer srv.Close()
 

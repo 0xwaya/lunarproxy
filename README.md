@@ -65,7 +65,30 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `start` | Configure + launch the stack and serve the API. Ctrl-C stops all. Runs the zkapi interactive setup itself when needed (TTY) — otherwise points at `deposit zkapi`. |
 | `version`, `help` | As expected. |
 
+### First-time setup
+
+`lunarproxy start` with no config (or with missing/invalid fields) offers an
+interactive wizard:
+
+```
+There is no active configuration. Would you like to configure now? [Y/n]
+Would you like to use Tor [T], Shadenet [S], or no network privacy [N]?
+Use zkapi? [M]ainnet, [T]estnet, or [N]one (direct API endpoint)?
+Would you like to use a prompt rewriter? [y/N]
+```
+
+Each answer is validated; secrets are read without echo. The wizard saves a
+0600 config and continues startup. In a non-interactive shell it prints what
+is missing instead of hanging.
+
 ### Config flags
+
+`--zkapi-mode mainnet|testnet|none` selects the zkapi network or a direct
+OpenAI-compatible endpoint. Direct mode uses `--direct-api-url URL` (a
+trailing `/v1` is accepted) and optional `--direct-api-key` (otherwise the
+client's `Authorization` header is passed through). Direct endpoints may use
+the selected transport; ShadeNet requires HTTPS because its proxy is
+CONNECT-only.
 
 `--transport tor|shadenet|direct` · `--tor-addr` (default 127.0.0.1:9050) ·
 `--shadenet-addr` (default 127.0.0.1:8118) · `--shadenet-token` (`@file` reads

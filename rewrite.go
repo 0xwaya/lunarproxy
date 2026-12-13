@@ -35,7 +35,7 @@ type rewriterState struct {
 	transcript rewriter.Transcript
 }
 
-func newRewriterState(cfg *Config, log ...func(string)) (*rewriterState, error) {
+func newRewriterState(cfg *Config, log ...func(string)) (requestRewriter, error) {
 	if cfg.RewriterURL == "" {
 		return nil, nil
 	}

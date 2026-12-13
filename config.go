@@ -29,6 +29,9 @@ type Config struct {
 	ZKAPIBin       string `json:"zkapi_bin,omitempty"`
 	ZKAPIConfigDir string `json:"zkapi_config_dir,omitempty"`
 	ZKAPIPort      int    `json:"zkapi_port,omitempty"`
+	ZKAPIMode      string `json:"zkapi_mode,omitempty"` // "mainnet", "testnet", or "none" (direct API)
+	DirectAPIURL   string `json:"direct_api_url,omitempty"`
+	DirectAPIKey   string `json:"direct_api_key,omitempty"`
 
 	RewriterURL         string `json:"rewriter_url,omitempty"`
 	RewriterModel       string `json:"rewriter_model,omitempty"`
@@ -153,7 +156,10 @@ func cmdConfig(args []string) error {
 	snBin := fs.String("shadenet-bin", "", "path to the shadenet binary")
 	zkBin := fs.String("zkapi-bin", "", "path to zkapi-clientd")
 	zkDir := fs.String("zkapi-config-dir", "", "zkapi-clientd profile directory")
-	zkPort := fs.Int("zkapi-port", 0, "zkapi daemon port (default 8791)")
+	zkPort := fs.Int("zkapi-port", 0, "zkapi daemon port (default 8787)")
+	zkMode := fs.String("zkapi-mode", "", "zkapi mode: mainnet, testnet, or none (direct API)")
+	directURL := fs.String("direct-api-url", "", "direct OpenAI-compatible base URL; 'none' clears")
+	directKey := fs.String("direct-api-key", "", "direct API bearer key; 'none' clears")
 	rewriterURL := fs.String("rewriter-url", "", "local LLM rewriter endpoint (OpenAI-compatible); 'none' clears")
 	rewriterModel := fs.String("rewriter-model", "", "rewriter model name")
 	rewriterAPIKey := fs.String("rewriter-api-key", "", "rewriter API key; 'none' clears")
@@ -197,6 +203,26 @@ func cmdConfig(args []string) error {
 	set(&cfg.RewriterURL, *rewriterURL, "rewriter-url")
 	set(&cfg.RewriterModel, *rewriterModel, "rewriter-model")
 	set(&cfg.RewriterAPIKey, *rewriterAPIKey, "rewriter-api-key")
+	if *zkMode != "" {
+		switch *zkMode {
+		case "mainnet", "testnet", "none":
+			cfg.ZKAPIMode = *zkMode
+		default:
+			return errors.New("--zkapi-mode must be mainnet, testnet, or none")
+		}
+	}
+	if *directURL != "" {
+		if *directURL == "none" {
+			cfg.DirectAPIURL = ""
+		} else {
+			normalized, err := normalizeDirectURL(*directURL)
+			if err != nil {
+				return err
+			}
+			cfg.DirectAPIURL = normalized
+		}
+	}
+	set(&cfg.DirectAPIKey, *directKey, "direct-api-key")
 	if *rewriterNotice != "" {
 		switch *rewriterNotice {
 		case "reasoning", "metadata", "off":
@@ -281,8 +307,16 @@ func printStatus(cfg *Config) error {
 		fmt.Printf(" %s reachable=%v", cfg.ShadenetAddr, tcpReachable(cfg.ShadenetAddr))
 	}
 	fmt.Println()
-	zkAddr := fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort())
-	fmt.Printf("zkapi:     %s reachable=%v (profile %s)\n", zkAddr, tcpReachable(zkAddr), cfg.ZKAPIConfigDir)
+	if cfg.ZKAPIMode == "none" {
+		fmt.Printf("direct API: %s\n", cfg.DirectAPIURL)
+	} else {
+		zkAddr := fmt.Sprintf("127.0.0.1:%d", cfg.zkapiPort())
+		mode := cfg.ZKAPIMode
+		if mode == "" {
+			mode = "zkapi"
+		}
+		fmt.Printf("zkapi:     %s reachable=%v (profile %s, %s)\n", zkAddr, tcpReachable(zkAddr), cfg.ZKAPIConfigDir, mode)
+	}
 	fmt.Printf("lunarproxy: %s reachable=%v\n", cfg.Listen, tcpReachable(cfg.Listen))
 	if cfg.RewriterURL != "" {
 		notice := cfg.RewriterNotice
