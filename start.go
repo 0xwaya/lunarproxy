@@ -139,17 +139,26 @@ func cmdStart(args []string) error {
 	case "direct":
 		relayArgs = append(relayArgs, "--relay-url=")
 	}
-	// Rewriting now lives in lunarproxy. Always clear any rewriter left in
-	// the daemon profile so it cannot rewrite a second time.
-	relayArgs = append(relayArgs, "--clear-rewriter")
+	// Rewriting now lives in lunarproxy. Older daemons may still have a
+	// rewriter in their profile, so ask them to clear it; newer daemons have
+	// no such flag and are retried without it.
 	if len(relayArgs) > 0 {
-		apply := exec.Command(bin, append([]string{"--config-dir", cfg.ZKAPIConfigDir, "config"}, relayArgs...)...)
-		apply.Env = env
-		var out bytes.Buffer
-		apply.Stdout = &out
-		apply.Stderr = &out
-		if err := apply.Run(); err != nil {
-			return fmt.Errorf("applying settings to the zkapi profile failed: %w%s", err, tailNote(splitLines(out.String())))
+		runApply := func(args []string) ([]byte, error) {
+			apply := exec.Command(bin, append([]string{"--config-dir", cfg.ZKAPIConfigDir, "config"}, args...)...)
+			apply.Env = env
+			var out bytes.Buffer
+			apply.Stdout = &out
+			apply.Stderr = &out
+			err := apply.Run()
+			return out.Bytes(), err
+		}
+		clearArgs := append(append([]string{}, relayArgs...), "--clear-rewriter")
+		out, err := runApply(clearArgs)
+		if err != nil && bytes.Contains(out, []byte("clear-rewriter")) {
+			out, err = runApply(relayArgs)
+		}
+		if err != nil {
+			return fmt.Errorf("applying settings to the zkapi profile failed: %w%s", err, tailNote(splitLines(string(out))))
 		}
 		fmt.Println("zkapi profile updated (transport" + rewriteNote(cfg) + ")")
 	}
