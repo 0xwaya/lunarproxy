@@ -73,7 +73,7 @@ func serveAPI(listen string, backend apiBackend, apiKey string, mc *modelCache, 
 		}
 		_ = json.NewEncoder(w).Encode(state)
 	})
-	mux.Handle("/v1/", withAuth(requestLifecycle(rp, rewriter, stdoutSink()), apiKey))
+	mux.Handle("/v1/", withAuth(requestLifecycle(rp, rewriter, stdoutSink(), mc), apiKey))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -129,8 +129,15 @@ const (
 	// trying again while the cache is empty or past its TTL (the daemon's
 	// companion may still be starting; without this every client punches the
 	// daemon itself).
-	modelColdRetry = 30 * time.Second
+	modelColdRetry = time.Minute
 )
+
+// activePosts counts in-flight inference/other POST requests. A background
+// model-list refresh must not compete with them for ShadeNet's small
+// per-session stream budget.
+var activePosts int32
+
+func modelRefreshAllowed() bool { return atomic.LoadInt32(&activePosts) == 0 }
 
 // modelsCachePath is where the persisted /v1/models snapshot lives: next to
 // lunarproxy's config file.
@@ -156,6 +163,9 @@ type modelCache struct {
 	ctype     string
 	fetchedAt time.Time
 	fetching  int32 // atomic: at most one in-flight fetch at a time
+
+	cancelMu    sync.Mutex
+	cancelFetch context.CancelFunc // background refresh only
 }
 
 // handler returns the /v1/models endpoint; anything that is not a plain list
@@ -212,6 +222,17 @@ func (mc *modelCache) handler(fallback http.Handler) http.Handler {
 	})
 }
 
+// cancelBackground aborts an in-flight background model-list refresh so it
+// stops holding a ShadeNet tunnel while a chat request needs the session's
+// stream slots. A later kick retries the refresh.
+func (mc *modelCache) cancelBackground() {
+	mc.cancelMu.Lock()
+	defer mc.cancelMu.Unlock()
+	if mc.cancelFetch != nil {
+		mc.cancelFetch()
+	}
+}
+
 // kick starts at most one background refresh; failures keep the current body.
 func (mc *modelCache) kick() {
 	if !atomic.CompareAndSwapInt32(&mc.fetching, 0, 1) {
@@ -219,7 +240,29 @@ func (mc *modelCache) kick() {
 	}
 	go func() {
 		defer atomic.StoreInt32(&mc.fetching, 0)
-		f, err := mc.fetch(context.Background())
+		if !modelRefreshAllowed() {
+			// Try again after the current inference finishes; a stale model
+			// list is harmless, a starved chat request is not.
+			time.AfterFunc(modelColdRetry, mc.kick)
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		mc.cancelMu.Lock()
+		mc.cancelFetch = cancel
+		mc.cancelMu.Unlock()
+		if !modelRefreshAllowed() {
+			mc.cancelMu.Lock()
+			mc.cancelFetch = nil
+			mc.cancelMu.Unlock()
+			cancel()
+			time.AfterFunc(modelColdRetry, mc.kick)
+			return
+		}
+		f, err := mc.fetch(ctx)
+		mc.cancelMu.Lock()
+		mc.cancelFetch = nil
+		mc.cancelMu.Unlock()
+		cancel()
 		if err != nil {
 			if verbose {
 				fmt.Println("lunarproxy: /v1/models refresh failed:", err)

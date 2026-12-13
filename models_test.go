@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -225,5 +226,29 @@ func TestModelCachePassesDaemonErrorsThrough(t *testing.T) {
 	resp.Body.Close()
 	if got := atomic.LoadInt32(&hits); got != 3 {
 		t.Fatalf("%d daemon fetches, want 3 (cache not used after recovery)", got)
+	}
+}
+
+func TestModelRefreshDefersToActivePosts(t *testing.T) {
+	atomic.StoreInt32(&activePosts, 1)
+	defer atomic.StoreInt32(&activePosts, 0)
+	if modelRefreshAllowed() {
+		t.Fatal("refresh allowed while a POST is active")
+	}
+	atomic.StoreInt32(&activePosts, 0)
+	if !modelRefreshAllowed() {
+		t.Fatal("refresh blocked with no active POST")
+	}
+}
+
+func TestModelCacheCancelBackground(t *testing.T) {
+	mc := &modelCache{}
+	ctx, cancel := context.WithCancel(context.Background())
+	mc.cancelFetch = cancel
+	mc.cancelBackground()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("background refresh was not canceled")
 	}
 }

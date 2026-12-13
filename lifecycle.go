@@ -571,11 +571,20 @@ func rewriteErrorSummary(err error) string {
 // "Received response: [N chars]" counter. The rewrite prelude is not the
 // response, so it never starts the counter. GETs (the cached /v1/models
 // included) are not reported here.
-func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink) http.Handler {
+func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink, background ...*modelCache) http.Handler {
+	var models *modelCache
+	if len(background) > 0 {
+		models = background[0]
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
+		}
+		atomic.AddInt32(&activePosts, 1)
+		defer atomic.AddInt32(&activePosts, -1)
+		if models != nil {
+			models.cancelBackground()
 		}
 		hasRewriter := rw != nil
 		if !hasRewriter && r.ContentLength > maxTeeBody {
