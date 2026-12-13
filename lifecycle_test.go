@@ -983,3 +983,20 @@ func TestRewriterProxyCachesIdenticalRequests(t *testing.T) {
 		t.Fatalf("cache log lines = %q", lines)
 	}
 }
+
+func TestResponseMeterSkipsDaemonErrorStatus(t *testing.T) {
+	caps := &meterCapture{}
+	m := &responseMeter{sink: caps.sink()}
+	w := &firstWriteWriter{ResponseWriter: &informationalWriter{}, meter: m}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadGateway)
+	_, _ = w.Write([]byte(`{"error":{"code":"upstream_error"}}`))
+	m.Finish()
+	live, done := caps.snapshot()
+	if len(live) != 0 || len(done) != 0 {
+		t.Fatalf("daemon error was metered as model output: live=%q done=%q", live, done)
+	}
+	if code, failed := w.upstreamErrorStatus(); !failed || code != http.StatusBadGateway {
+		t.Fatalf("upstream error = %v, %d", failed, code)
+	}
+}
