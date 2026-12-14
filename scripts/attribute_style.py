@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Attribute rewritten passages to authors with retries and honest coverage."""
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DATA = Path(sys.argv[1] if len(sys.argv) > 1 else '/tmp/stylebench/dataset-pilot.json')
+OUT = Path(sys.argv[2] if len(sys.argv) > 2 else '/tmp/stylebench/attribution-retry.json')
+ENDPOINT = os.environ.get('ATTRIBUTION_URL', 'http://127.0.0.1:8012/v1/chat/completions')
+MODEL = os.environ.get('ATTRIBUTION_MODEL', 'current')
+MAX_TOKENS = int(os.environ.get('ATTRIBUTION_MAX_TOKENS', '8192'))
+STRATEGIES = os.environ.get('ATTRIBUTION_STRATEGIES', 'original,simple,chain,chain-style-a,chain-style-b,chain-double,semantic').split(',')
+FAKE_NAMES = ['Aster', 'Boreal', 'Cinder', 'Dune', 'Ember', 'Fable', 'Grove', 'Harbor', 'Iris', 'Juno', 'Kestrel', 'Lumen']
+
+
+def call(prompt, attempts=4):
+    payload = {
+        'model': MODEL,
+        'stream': False,
+        'temperature': 0,
+        'max_tokens': MAX_TOKENS,
+        'messages': [{'role': 'user', 'content': prompt}],
+    }
+    if os.environ.get('ATTRIBUTION_NO_THINKING') == '1':
+        payload['chat_template_kwargs'] = {'enable_thinking': False}
+    body = json.dumps(payload).encode()
+    last = None
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(ENDPOINT, data=body, headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=300) as response:
+                raw = json.load(response)
+            message = raw['choices'][0]['message']
+            content = message.get('content') or message.get('reasoning_content') or ''
+            start, end = content.find('{'), content.rfind('}')
+            if start >= 0 and end > start:
+                answer = json.loads(content[start:end + 1])
+                if isinstance(answer.get('answers'), list) and answer['answers']:
+                    return answer['answers'], None
+            last = 'no JSON answer: ' + content[:300]
+        except Exception as exc:
+            last = repr(exc)
+        time.sleep(2 * (attempt + 1))
+    return None, last
+
+
+def main():
+    dataset = json.loads(DATA.read_text())
+    authors = [a['name'] for a in dataset['authors']]
+    fake_by_author = {name: FAKE_NAMES[i % len(FAKE_NAMES)] for i, name in enumerate(authors)}
+    fake_names = [fake_by_author[name] for name in authors]
+    fake_language = {fake_by_author[a['name']]: a.get('language', '?') for a in dataset['authors']}
+    reference = ''
+    for author in dataset['authors']:
+        reference += f"\n=== {fake_by_author[author['name']]} ===\n"
+        for text in author['reference'][:10]:
+            reference += text + '\n'
+    batch_count = min(len(a['test']) for a in dataset['authors'])
+    results = []
+    for strategy in STRATEGIES:
+        path = DATA.parent / f'rewrites-{strategy}.json'
+        if not path.exists():
+            continue
+        rewrites = json.loads(path.read_text())
+        for batch in range(batch_count):
+            items = [{'author': fake_by_author[a['name']], 'text': rewrites[a['name']][batch]} for a in dataset['authors']]
+            seed = batch + 1
+            for i in range(len(items) - 1, 0, -1):
+                seed = (seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+                j = seed % (i + 1)
+                items[i], items[j] = items[j], items[i]
+            prompt = f'''You are matching writing samples to pseudonymous speakers. Each speaker has a reference blob. For each numbered quote, choose the pseudonym whose reference blob best matches its style. Choose exactly one of: {', '.join(fake_names)}.
+Output ONLY JSON: {{"answers":["Pseudonym", ...]}} with {len(items)} entries in test order. Do not explain.
+
+REFERENCE BLOBS:{reference}
+QUOTES:
+'''
+            truth = []
+            for i, item in enumerate(items):
+                prompt += f"[{i+1}] {item['text']}\n\n"
+                truth.append(item['author'])
+            answers, error = call(prompt)
+            correct = None
+            if answers is not None and len(answers) == len(truth):
+                correct = sum(a == t for a, t in zip(answers, truth))
+            results.append({
+                'strategy': strategy,
+                'batch': batch,
+                'truth': truth,
+                'answers': answers,
+                'correct': correct,
+                'error': error,
+            })
+            print(strategy, batch, 'correct', correct, 'error', error, flush=True)
+    OUT.write_text(json.dumps(results, indent=2))
+    for strategy in STRATEGIES:
+        rows = [r for r in results if r['strategy'] == strategy]
+        valid = [r for r in rows if r['correct'] is not None]
+        if not rows:
+            continue
+        total = sum(len(r['truth']) for r in valid)
+        correct = sum(r['correct'] for r in valid)
+        accuracy = f'{100*correct/total:.1f}%' if total else 'n/a'
+        print(f'{strategy}: {correct}/{total} = {accuracy}; valid batches {len(valid)}/{len(rows)}')
+        languages = sorted(set(fake_language.values()))
+        if len(languages) > 1:
+            for language in languages:
+                lang_total = 0
+                lang_correct = 0
+                for row in valid:
+                    for truth, answer in zip(row['truth'], row['answers'] or []):
+                        if fake_language.get(truth, '?') != language:
+                            continue
+                        lang_total += 1
+                        if answer == truth:
+                            lang_correct += 1
+                if lang_total:
+                    print(f'  {language}: {lang_correct}/{lang_total} = {100*lang_correct/lang_total:.1f}%')
+
+
+if __name__ == '__main__':
+    main()

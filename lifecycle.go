@@ -586,7 +586,10 @@ func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink, ba
 		if models != nil {
 			models.cancelBackground()
 		}
-		hasRewriter := rw != nil
+		// Local test/control headers: skip rewriting entirely, choose a
+		// strategy for this request, or return the rewritten request without
+		// calling the target. They are stripped before proxying.
+		hasRewriter := rw != nil && r.Header.Get("X-Lunarproxy-No-Rewrite") != "1"
 		if !hasRewriter && r.ContentLength > maxTeeBody {
 			next.ServeHTTP(w, r)
 			return
@@ -625,7 +628,11 @@ func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink, ba
 		streaming := requestStream(body)
 		var notice *rewriter.Notice
 		if rewrite {
-			rewritten, n, rerr := rw.Rewrite(r.Context(), body)
+			ctx := r.Context()
+			if strategy := r.Header.Get("X-Lunarproxy-Rewriter-Strategy"); strategy != "" {
+				ctx = withRewriterStrategy(ctx, strategy)
+			}
+			rewritten, n, rerr := rw.Rewrite(ctx, body)
 			if rerr != nil {
 				sink.Line("Rewrite failed: " + rewriteErrorSummary(rerr))
 				writeRewriteError(w, rerr)
@@ -636,6 +643,17 @@ func requestLifecycle(next http.Handler, rw requestRewriter, sink *stageSink, ba
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
+		if r.Header.Get("X-Lunarproxy-Rewrite-Only") == "1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rewritten": json.RawMessage(body),
+				"notice":    notice,
+			})
+			return
+		}
+		r.Header.Del("X-Lunarproxy-No-Rewrite")
+		r.Header.Del("X-Lunarproxy-Rewriter-Strategy")
+		r.Header.Del("X-Lunarproxy-Rewrite-Only")
 
 		start := time.Now()
 		firstResp := make(chan struct{})
@@ -909,6 +927,7 @@ type rewriterProxy struct {
 	ln       net.Listener
 	client   *http.Client
 	cache    rewriteCache
+	strategy string
 }
 
 // rewriterEndpoint resolves a configured rewriter URL to its chat-completions
@@ -931,12 +950,16 @@ func rewriterEndpoint(rawURL string) string {
 // newRewriterProxy starts the forwarder on a free loopback port. The
 // transcript calls /v1/chat/completions on it; the forwarder relays to the
 // endpoint resolved from the configured URL.
-func newRewriterProxy(rawURL string, say func(string)) (*rewriterProxy, error) {
+func newRewriterProxy(rawURL string, say func(string), strategy ...string) (*rewriterProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	rp := &rewriterProxy{endpoint: rewriterEndpoint(rawURL), say: say, ln: ln, client: directRewriterClient()}
+	selected := strategySimple
+	if len(strategy) > 0 && strategy[0] != "" {
+		selected = strategy[0]
+	}
+	rp := &rewriterProxy{endpoint: rewriterEndpoint(rawURL), say: say, ln: ln, client: directRewriterClient(), strategy: selected}
 	go func() { _ = http.Serve(ln, rp) }()
 	return rp, nil
 }
@@ -988,13 +1011,35 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rewriter proxy: read body: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	rewriteCalls.Add(1)
 	key := rp.cacheKey(body)
 	if cached, ok := rp.cache.get(key); ok {
 		rp.writeResponse(w, cached.status, cached.header, cached.body)
 		rp.logRewrite(cached.status, cached.body, true)
 		return
 	}
+	if rp.strategy != strategySimple {
+		model, texts, err := extractRequestTexts(body)
+		if err != nil {
+			rp.say("Rewrite call failed: " + err.Error())
+			http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		rewritten, err := rp.rewriteTexts(r.Context(), texts, rp.strategy, model, apiKey, "")
+		if err != nil {
+			rp.say("Rewrite call failed: " + err.Error())
+			http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		respBody := buildRewriterResponse(rewritten)
+		header := make(http.Header)
+		header.Set("Content-Type", "application/json")
+		rp.cache.put(key, cachedRewrite{status: http.StatusOK, header: header.Clone(), body: append([]byte(nil), respBody...)})
+		rp.logRewrite(http.StatusOK, respBody, false)
+		rp.writeResponse(w, http.StatusOK, header, respBody)
+		return
+	}
+	rewriteCalls.Add(1)
 	up, err := http.NewRequestWithContext(r.Context(), r.Method, rp.endpoint, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "rewriter proxy: "+err.Error(), http.StatusBadGateway)

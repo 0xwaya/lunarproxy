@@ -1,2 +1,6 @@
 # compiled binary (build: go build -o lunarproxy .)
 /lunarproxy
+
+# Python bytecode
+__pycache__/
+*.py[cod]

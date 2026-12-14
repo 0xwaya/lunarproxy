@@ -833,7 +833,7 @@ func TestRequestLifecycleRewritesAndEmitsPrelude(t *testing.T) {
 	defer rewriterSrv.Close()
 	caps := &meterCapture{}
 	lines := &lineCapture{}
-	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake"}, lines.say)
+	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake", RewriterStrategy: strategySimple}, lines.say)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +881,7 @@ func TestRequestLifecycleRewritesAndEmitsPrelude(t *testing.T) {
 func TestRequestLifecycleAnnotatesNonStreaming(t *testing.T) {
 	rewriterSrv := newFakeRewriterServer(t, []string{"Provide information about dogs."})
 	defer rewriterSrv.Close()
-	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake"})
+	st, err := newRewriterState(&Config{RewriterURL: rewriterSrv.URL, RewriterModel: "fake", RewriterStrategy: strategySimple})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,6 +38,7 @@ type Config struct {
 	RewriterAPIKey      string `json:"rewriter_api_key,omitempty"`
 	RewriterNotice      string `json:"rewriter_notice,omitempty"`
 	RewriterInstruction string `json:"rewriter_instruction,omitempty"`
+	RewriterStrategy    string `json:"rewriter_strategy,omitempty"` // simple, chain, or semantic
 
 	APIKey          string `json:"api_key,omitempty"`          // optional auth for lunarproxy's own API
 	TestnetPassword string `json:"testnet_password,omitempty"` // zkapi sepolia testnet password, passed to the daemon via env
@@ -165,6 +166,7 @@ func cmdConfig(args []string) error {
 	rewriterAPIKey := fs.String("rewriter-api-key", "", "rewriter API key; 'none' clears")
 	rewriterNotice := fs.String("rewriter-notice", "", "rewriter preview: reasoning, metadata, or off")
 	rewriterInstruction := fs.String("rewriter-instruction-file", "", "custom rewriter instruction file; 'none' clears")
+	rewriterStrategy := fs.String("rewriter-strategy", "", "rewrite strategy: simple, chain, or semantic; 'none' clears")
 	apiKey := fs.String("api-key", "", "require this Bearer key on lunarproxy's API; 'none' clears")
 	testnetPW := fs.String("testnet-password", "", "zkapi sepolia testnet password, set once; @file reads it from a file; 'none' clears")
 	envFile := fs.String("env-file", "", "optional env file sourced for the child daemons")
@@ -240,6 +242,16 @@ func cmdConfig(args []string) error {
 				return fmt.Errorf("read rewriter instruction: %w", err)
 			}
 			cfg.RewriterInstruction = string(raw)
+		}
+	}
+	if *rewriterStrategy != "" {
+		switch *rewriterStrategy {
+		case "none":
+			cfg.RewriterStrategy = ""
+		case strategySimple, strategyChain, strategySemantic, strategyChainStyleA, strategyChainStyleB, strategyChainDouble:
+			cfg.RewriterStrategy = *rewriterStrategy
+		default:
+			return errors.New("--rewriter-strategy must be simple, chain, semantic, chain-style-a, chain-style-b, chain-double, or none")
 		}
 	}
 	set(&cfg.APIKey, *apiKey, "api-key")

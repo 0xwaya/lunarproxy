@@ -22,17 +22,32 @@ type requestRewriter interface {
 	Close() error
 }
 
-// rewriterState owns the prompt-rewrite transcript. The daemon no longer
+// rewriterState owns the prompt-rewrite transcripts. The daemon no longer
 // sees the rewriter: lunarproxy rewrites the request body first, then sends
-// the normalized transcript to the daemon with --clear-rewriter.
+// the normalized transcript to the daemon with --clear-rewriter. Each
+// strategy has its own forwarder and transcript so a strategy change cannot
+// replay another strategy's cached wording.
 type rewriterState struct {
-	cfg        rewriter.Config
-	forwarder  *rewriterProxy
-	noticeMode string
-	logf       func(string)
+	cfg             rewriter.Config
+	noticeMode      string
+	logf            func(string)
+	defaultStrategy string
 
-	mu         sync.Mutex
-	transcript rewriter.Transcript
+	mu          sync.Mutex
+	forwarders  map[string]*rewriterProxy
+	locks       map[string]*sync.Mutex
+	transcripts map[string]*rewriter.Transcript
+}
+
+type rewriterStrategyKey struct{}
+
+func withRewriterStrategy(ctx context.Context, strategy string) context.Context {
+	return context.WithValue(ctx, rewriterStrategyKey{}, strategy)
+}
+
+func strategyFromContext(ctx context.Context) string {
+	strategy, _ := ctx.Value(rewriterStrategyKey{}).(string)
+	return strategy
 }
 
 func newRewriterState(cfg *Config, log ...func(string)) (requestRewriter, error) {
@@ -46,12 +61,27 @@ func newRewriterState(cfg *Config, log ...func(string)) (requestRewriter, error)
 	if len(log) > 0 && log[0] != nil {
 		logf = log[0]
 	}
-	forwarder, err := newRewriterProxy(cfg.RewriterURL, logf)
-	if err != nil {
-		return nil, err
+	defaultStrategy := normalizeStrategy(cfg.RewriterStrategy)
+	if defaultStrategy == "" {
+		return nil, errors.New("rewriter strategy must be simple, chain, or semantic")
+	}
+	forwarders := make(map[string]*rewriterProxy, 3)
+	locks := make(map[string]*sync.Mutex, 3)
+	transcripts := make(map[string]*rewriter.Transcript, 3)
+	for _, strategy := range []string{strategySimple, strategyChain, strategySemantic, strategyChainStyleA, strategyChainStyleB, strategyChainDouble} {
+		forwarder, err := newRewriterProxy(cfg.RewriterURL, logf, strategy)
+		if err != nil {
+			for _, open := range forwarders {
+				open.Close()
+			}
+			return nil, err
+		}
+		forwarders[strategy] = forwarder
+		locks[strategy] = &sync.Mutex{}
+		transcripts[strategy] = &rewriter.Transcript{}
 	}
 	rc := rewriter.Config{
-		URL:         "http://" + forwarder.Addr(),
+		URL:         "http://" + forwarders[defaultStrategy].Addr(),
 		Model:       cfg.RewriterModel,
 		APIKey:      cfg.RewriterAPIKey,
 		Notice:      cfg.RewriterNotice,
@@ -61,20 +91,38 @@ func newRewriterState(cfg *Config, log ...func(string)) (requestRewriter, error)
 		rc.Notice = "reasoning"
 	}
 	if err := rc.Validate(); err != nil {
-		forwarder.Close()
+		for _, forwarder := range forwarders {
+			forwarder.Close()
+		}
 		return nil, fmt.Errorf("rewriter config: %w", err)
 	}
-	return &rewriterState{cfg: rc, forwarder: forwarder, noticeMode: rc.Notice, logf: logf}, nil
+	return &rewriterState{
+		cfg:             rc,
+		noticeMode:      rc.Notice,
+		logf:            logf,
+		defaultStrategy: defaultStrategy,
+		forwarders:      forwarders,
+		locks:           locks,
+		transcripts:     transcripts,
+	}, nil
 }
 
 func (s *rewriterState) NoticeMode() string { return s.noticeMode }
 
 func (s *rewriterState) Close() error {
-	if s == nil || s.forwarder == nil {
+	if s == nil {
 		return nil
 	}
-	s.forwarder.Close()
+	for _, forwarder := range s.forwarders {
+		forwarder.Close()
+	}
 	return nil
+}
+
+func (s *rewriterState) configFor(strategy string) rewriter.Config {
+	cfg := s.cfg
+	cfg.URL = "http://" + s.forwarders[strategy].Addr()
+	return cfg
 }
 
 // minimalSystemPrompt replaces the caller's system/developer messages before
@@ -122,15 +170,25 @@ func sanitizeSystemMessages(body []byte) ([]byte, error) {
 	return json.Marshal(request)
 }
 
-// Rewrite normalizes the request's user turns through the transcript and
-// replaces the caller's system prompt with a fixed identity-free one. The
-// transcript is stateful and must be serialized; the forwarder it calls is
-// safe for concurrent use.
+// Rewrite normalizes the request's user turns and replaces the caller's
+// system prompt with a fixed identity-free one. Single-turn requests use a
+// direct concurrent path; multi-turn requests use a per-strategy transcript
+// so cached wording cannot leak across strategies.
 func (s *rewriterState) Rewrite(ctx context.Context, body []byte) ([]byte, *rewriter.Notice, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	strategy := s.defaultStrategy
+	if override := strategyFromContext(ctx); override != "" {
+		if normalized := normalizeStrategy(override); normalized != "" {
+			strategy = normalized
+		}
+	}
+	if rewritten, notice, ok, err := s.rewriteSingle(ctx, body, strategy); ok {
+		return rewritten, notice, err
+	}
+	lock := s.locks[strategy]
+	lock.Lock()
+	defer lock.Unlock()
 	calls := rewriteCalls.Load()
-	rewritten, notice, err := s.transcript.Rewrite(ctx, body, s.cfg)
+	rewritten, notice, err := s.transcripts[strategy].Rewrite(ctx, body, s.configFor(strategy))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -149,6 +207,117 @@ func (s *rewriterState) Rewrite(ctx context.Context, body []byte) ([]byte, *rewr
 		s.logf(fmt.Sprintf("Rewrote (cached): %q. Sending to remote model", previewOf(strings.Join(n.Texts, " "))))
 	}
 	return rewritten, &n, nil
+}
+
+// rewriteSingle handles the common one-user-message case without the
+// transcript lock. It returns ok=false for multi-turn or non-user requests so
+// the caller can use the stateful transcript path.
+func (s *rewriterState) rewriteSingle(ctx context.Context, body []byte, strategy string) ([]byte, *rewriter.Notice, bool, error) {
+	var request map[string]json.RawMessage
+	if json.Unmarshal(body, &request) != nil {
+		return nil, nil, false, nil
+	}
+	rawMessages, ok := request["messages"]
+	if !ok {
+		return nil, nil, false, nil
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(rawMessages, &messages) != nil || len(messages) == 0 {
+		return nil, nil, false, nil
+	}
+	// A first turn may carry system/developer context, but any assistant or
+	// tool history means the stateful transcript must handle it.
+	userIndex := -1
+	for i, raw := range messages {
+		var meta struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			return nil, nil, false, nil
+		}
+		switch meta.Role {
+		case "user":
+			if userIndex >= 0 {
+				return nil, nil, false, nil
+			}
+			userIndex = i
+		case "system", "developer":
+		default:
+			return nil, nil, false, nil
+		}
+	}
+	if userIndex < 0 {
+		return nil, nil, false, nil
+	}
+	var message map[string]json.RawMessage
+	if json.Unmarshal(messages[userIndex], &message) != nil {
+		return nil, nil, false, nil
+	}
+	rawContent, ok := message["content"]
+	if !ok {
+		return nil, nil, false, nil
+	}
+	var text string
+	var texts []string
+	var parts []map[string]json.RawMessage
+	var indices []int
+	if json.Unmarshal(rawContent, &text) == nil {
+		if strings.TrimSpace(text) == "" {
+			rewritten, err := sanitizeSystemMessages(body)
+			return rewritten, nil, true, err
+		}
+		texts = []string{text}
+	} else {
+		if json.Unmarshal(rawContent, &parts) != nil {
+			return nil, nil, false, nil
+		}
+		for i, part := range parts {
+			var kind string
+			_ = json.Unmarshal(part["type"], &kind)
+			if kind != "text" {
+				continue
+			}
+			var partText string
+			if json.Unmarshal(part["text"], &partText) != nil {
+				return nil, nil, false, nil
+			}
+			if strings.TrimSpace(partText) == "" {
+				continue
+			}
+			indices = append(indices, i)
+			texts = append(texts, partText)
+		}
+		if len(texts) == 0 {
+			rewritten, err := sanitizeSystemMessages(body)
+			return rewritten, nil, true, err
+		}
+	}
+	rewrittenTexts, err := s.forwarders[strategy].rewriteTexts(
+		ctx, texts, strategy, s.cfg.Model, s.cfg.APIKey, s.cfg.EffectiveInstruction())
+	if err != nil {
+		return nil, nil, true, err
+	}
+	if parts == nil {
+		message["content"], _ = json.Marshal(rewrittenTexts[0])
+	} else {
+		for i, index := range indices {
+			parts[index]["text"], _ = json.Marshal(rewrittenTexts[i])
+		}
+		message["content"], _ = json.Marshal(parts)
+	}
+	messages[userIndex], _ = json.Marshal(message)
+	request["messages"], _ = json.Marshal(messages)
+	rewritten, err := json.Marshal(request)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	rewritten, err = sanitizeSystemMessages(rewritten)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	notice := &rewriter.Notice{MessageIndex: userIndex, Texts: rewrittenTexts, Source: "lunarproxy-rewriter"}
+	s.logf(fmt.Sprintf("Rewrote: %q. Sending to remote model", previewOf(strings.Join(rewrittenTexts, " "))))
+	return rewritten, notice, true, nil
 }
 
 func hasMessages(body []byte) bool {

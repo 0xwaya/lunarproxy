@@ -98,7 +98,8 @@ proxy and for `deposit` to `init` a fresh identity) · `--shadenet-bin` ·
 `--zkapi-bin` · `--zkapi-config-dir` · `--zkapi-port` (default 8791) ·
 `--rewriter-url` / `--rewriter-model` (local rewriter LLM) ·
 `--rewriter-api-key` · `--rewriter-notice reasoning|metadata|off` ·
-`--rewriter-instruction-file` · `--api-key`
+`--rewriter-instruction-file` · `--rewriter-strategy simple|chain|semantic|chain-style-a|chain-style-b|chain-double` ·
+`--api-key`
 (optional Bearer key for lunarproxy's API; `none` clears) ·
 `--testnet-password` (the zkapi sepolia shared testnet password, set once;
 `@file` reads it from a file, `none` clears — it is passed to the daemon as
@@ -229,6 +230,14 @@ Received response: [342 chars]
   ... [214 chars]". Sending to remote model`; the first line reads
   `... Sending to rewrite`. The visible prelude label is
   `lunarproxy prompt rewrite`.
+- `--rewriter-strategy` selects the normalization strategy. `simple` is the
+  original one-query control. `chain` (the default) detects the language,
+  translates through Chinese (or English for Chinese sources), and translates
+  back. `chain-style-a` and `chain-style-b` apply explicit neutral-style rules
+  on both legs. `chain-double` adds a second independent pivot. `semantic`
+  extracts a language-independent meaning form and regenerates from it. The
+  benchmark harness in `scripts/` and the opt-in Go tests compare these
+  strategies with a no-rewrite control and pseudonym-to-blob attribution.
 - Before the rewritten request leaves lunarproxy, every system/developer
   message is replaced by one fixed canonical harness prompt. The pi profile
   is the static pi 1.0.0 default (tool instructions and rules, without docs
