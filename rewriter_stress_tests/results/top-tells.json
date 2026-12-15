@@ -1,0 +1,30 @@
+{
+  "top_tells": [
+    {
+      "tell": "Justifies a technical choice by naming the condition, prerequisite, or cost that makes it preferable.",
+      "evidence": "\u201cWe could skip the calls\u201d gives way to a preferred fix \u201csince these characters are really only useful for TTY outputs.\u201d In Japanese, \u201cutf8mb4 \u3092\u63a8\u5968\u3059\u308b\u3002\u201d is justified by \u201c\u4e00\u62ec\u5909\u63db\u3067\u7121\u99c4\u3092\u6e1b\u3089\u305b\u308b\u3002\u201d Other examples put the condition first: \u201c\u30eb\u30fc\u30c8\u60c5\u5831\u304c\u6b32\u3057\u3044\u5834\u5408\u306f Directions API \u3092\u4f7f\u3044\u307e\u3059\u201d and \u201cno puede eliminarse. La alternativa es crear\u201d.",
+      "count": 8
+    },
+    {
+      "tell": "Narrows a claim to what the source or the writer\u2019s own knowledge supports.",
+      "evidence": "The writer checks \u201cthe title of the Verge article I linked to,\u201d distinguishes \u201cnot about fair use, but about pirated e-books,\u201d and contrasts \u201cthe leaked 2025 Anthropic financials\u201d with \u201cwhat happened in 2026.\u201d Explicit limits include \u201cI've not seen confirmation one way or the other\u201d and \u201c\u30b3\u30d4\u30da\u3060\u3051\u3067\u306f\u5224\u65ad\u3067\u304d\u306a\u3044\u201d (the pasted material alone is not enough to tell).",
+      "count": 7
+    },
+    {
+      "tell": "Returns to a recognizable technical subject, using specific names and vocabulary rather than generic terms.",
+      "evidence": "Boreal\u2019s examples connect \u201cOpus 5.5,\u201d \u201ctraining costs,\u201d and \u201chalf the price\u201d; Dune\u2019s concern is command-line behavior such as \u201cstderr being TTY.\u201d Grove\u2019s \u201cGoogle Play Console\u201d and \u201cpara release\u201d distinguish app deployment from Harbor\u2019s \u201cbloque PHP\u201d and \u201cconsultas preparadas.\u201d Fable pairs \u201co browser\u201d with \u201celementos do DOM.\u201d",
+      "count": 7
+    },
+    {
+      "tell": "Explains a subtle technical difference by holding the shared behavior constant and isolating what changes.",
+      "evidence": "A distinction \u201cinvisible with a conventional URL\u201d matters when the URL \u201ccarries additional routing information.\u201d The Portuguese comparison keeps \u201co mesmo resultado\u201d and \u201co mesmo CIL\u201d fixed while identifying \u201cum custo de execu\u00e7\u00e3o diferente.\u201d The Spanish range definitions repeat \u201ccuya celda superior izquierda es la coordenada dada\u201d; only the fourth adds \u201cy cuyo n\u00famero de filas\u201d.",
+      "count": 6
+    },
+    {
+      "tell": "Uses a short lead-in and a colon to introduce a source, example, or list directly in the prose.",
+      "evidence": "Source links follow \u201carticle I linked to: https://www.theverge.com\u201d and \u201cthere: https://simonwillison.net/\u201d. The same construction introduces examples (\u201c\u53c2\u8003\u8a18\u4e8b\u3068\u3057\u3066\u4ee5\u4e0b\u3092\u6319\u3052\u308b\uff1a\u201d), enumerations (\u201chay otros dos formatos: el tercer formato\u201d), and practical options (\u201cProblema:\u201d, \u201cAlternativa:\u201d).",
+      "count": 6
+    }
+  ],
+  "error": null
+}

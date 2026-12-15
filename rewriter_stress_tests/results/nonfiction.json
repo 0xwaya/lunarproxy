@@ -1,0 +1,49 @@
+{
+  "dataset": "nonfiction",
+  "attacker": "local qwen4 (non-thinking)",
+  "note": "fake-name blobs; 10 batches per strategy",
+  "strategies": {
+    "chain": {
+      "correct": 78,
+      "total": 100,
+      "accuracy": 0.78,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-double": {
+      "correct": 74,
+      "total": 100,
+      "accuracy": 0.74,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-style-a": {
+      "correct": 76,
+      "total": 100,
+      "accuracy": 0.76,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-style-b": {
+      "correct": 81,
+      "total": 100,
+      "accuracy": 0.81,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "original": {
+      "correct": 84,
+      "total": 100,
+      "accuracy": 0.84,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "simple": {
+      "correct": 81,
+      "total": 100,
+      "accuracy": 0.81,
+      "valid_batches": 10,
+      "batches": 10
+    }
+  }
+}

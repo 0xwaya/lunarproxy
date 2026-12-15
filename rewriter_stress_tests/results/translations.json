@@ -1,0 +1,49 @@
+{
+  "dataset": "translations",
+  "attacker": "local qwen4 (non-thinking)",
+  "note": "aligned verse ranges; 10 batches per strategy",
+  "strategies": {
+    "chain": {
+      "correct": 9,
+      "total": 100,
+      "accuracy": 0.09,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-double": {
+      "correct": 6,
+      "total": 100,
+      "accuracy": 0.06,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-style-a": {
+      "correct": 18,
+      "total": 100,
+      "accuracy": 0.18,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-style-b": {
+      "correct": 11,
+      "total": 100,
+      "accuracy": 0.11,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "original": {
+      "correct": 47,
+      "total": 100,
+      "accuracy": 0.47,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "simple": {
+      "correct": 20,
+      "total": 100,
+      "accuracy": 0.2,
+      "valid_batches": 10,
+      "batches": 10
+    }
+  }
+}

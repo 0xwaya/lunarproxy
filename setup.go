@@ -458,6 +458,20 @@ func firstNonZero(values ...int) int {
 	return 0
 }
 
+// setRewriterMode applies the setup wizard's two-way choice. Advanced
+// strategies selected with --rewriter-strategy are preserved when the user
+// keeps two-way translation.
+func setRewriterMode(cfg *Config, mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "s", "simple", "paraphrase":
+		cfg.RewriterStrategy = strategySimple
+	case "t", "translate", "two-way", "chain":
+		if cfg.RewriterStrategy == "" || cfg.RewriterStrategy == strategySimple {
+			cfg.RewriterStrategy = strategyChain
+		}
+	}
+}
+
 func askRewriter(cfg *Config) {
 	if !askYesNo("Would you like to use a prompt rewriter?", cfg.RewriterURL != "") {
 		cfg.RewriterURL = ""
@@ -476,6 +490,17 @@ func askRewriter(cfg *Config) {
 	}
 	for cfg.RewriterModel == "" {
 		cfg.RewriterModel = askLine("Rewriter model", cfg.RewriterModel)
+	}
+	modeFallback := "t"
+	if cfg.RewriterStrategy == strategySimple {
+		modeFallback = "s"
+	}
+	for {
+		mode := askChoice("Rewriter mode: [T]wo-way translation (English to Chinese and back) or [S]imple paraphrase?", "t/s", modeFallback)
+		if mode == "t" || mode == "s" {
+			setRewriterMode(cfg, mode)
+			break
+		}
 	}
 	fmt.Print("Rewriter API key (optional, 'none' clears): ")
 	if key := readSecret(); key == "none" {

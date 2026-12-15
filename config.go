@@ -335,7 +335,11 @@ func printStatus(cfg *Config) error {
 		if notice == "" {
 			notice = "reasoning"
 		}
-		fmt.Printf("rewriter:  %s (%s, %s)\n", cfg.RewriterURL, cfg.RewriterModel, notice)
+		strategy := cfg.RewriterStrategy
+		if strategy == "" {
+			strategy = strategyChain
+		}
+		fmt.Printf("rewriter:  %s (%s, %s, %s)\n", cfg.RewriterURL, cfg.RewriterModel, notice, strategy)
 		if cfg.RewriterAPIKey != "" {
 			fmt.Println("rewriter API key: [redacted]")
 		}

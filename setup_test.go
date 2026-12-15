@@ -73,3 +73,20 @@ func TestEnsureConfiguredNonInteractive(t *testing.T) {
 		t.Fatal("non-interactive setup wrote a config")
 	}
 }
+
+func TestSetRewriterMode(t *testing.T) {
+	cfg := &Config{}
+	setRewriterMode(cfg, "t")
+	if cfg.RewriterStrategy != strategyChain {
+		t.Fatalf("two-way strategy = %q, want %q", cfg.RewriterStrategy, strategyChain)
+	}
+	cfg.RewriterStrategy = strategyChainDouble
+	setRewriterMode(cfg, "t")
+	if cfg.RewriterStrategy != strategyChainDouble {
+		t.Fatalf("advanced chain strategy was not preserved: %q", cfg.RewriterStrategy)
+	}
+	setRewriterMode(cfg, "s")
+	if cfg.RewriterStrategy != strategySimple {
+		t.Fatalf("simple strategy = %q, want %q", cfg.RewriterStrategy, strategySimple)
+	}
+}

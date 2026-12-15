@@ -1,0 +1,42 @@
+{
+  "dataset": "topic_disjoint_modern",
+  "attacker": "astra",
+  "note": "first five batches per strategy; later batches were blocked by OA issuance limits",
+  "strategies": {
+    "chain": {
+      "correct": 50,
+      "total": 50,
+      "accuracy": 1.0,
+      "valid_batches": 5,
+      "batches": 5
+    },
+    "chain-style-a": {
+      "correct": 50,
+      "total": 50,
+      "accuracy": 1.0,
+      "valid_batches": 5,
+      "batches": 5
+    },
+    "chain-style-b": {
+      "correct": 50,
+      "total": 50,
+      "accuracy": 1.0,
+      "valid_batches": 5,
+      "batches": 5
+    },
+    "original": {
+      "correct": 50,
+      "total": 50,
+      "accuracy": 1.0,
+      "valid_batches": 5,
+      "batches": 5
+    },
+    "simple": {
+      "correct": 50,
+      "total": 50,
+      "accuracy": 1.0,
+      "valid_batches": 5,
+      "batches": 5
+    }
+  }
+}

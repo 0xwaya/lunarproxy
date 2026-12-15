@@ -141,6 +141,8 @@ QUOTES:
         accuracy = f'{100*correct/total:.1f}%' if total else 'n/a'
         print(f'{strategy}: {correct}/{total} = {accuracy}; valid batches {len(valid)}/{len(rows)}')
         languages = sorted(set(fake_language.values()))
+        summary = {}
+        languages = sorted(set(fake_language.values()))
         if len(languages) > 1:
             for language in languages:
                 lang_total = 0
@@ -154,6 +156,23 @@ QUOTES:
                             lang_correct += 1
                 if lang_total:
                     print(f'  {language}: {lang_correct}/{lang_total} = {100*lang_correct/lang_total:.1f}%')
+                    summary[language] = {'correct': lang_correct, 'total': lang_total}
+        summary_path = OUT.with_suffix('.summary.json')
+        all_summaries = {}
+        if summary_path.exists():
+            try:
+                all_summaries = json.loads(summary_path.read_text())
+            except Exception:
+                all_summaries = {}
+        all_summaries[strategy] = {
+            'correct': correct,
+            'total': total,
+            'accuracy': (correct / total) if total else None,
+            'valid_batches': len(valid),
+            'batches': len(rows),
+            'languages': summary,
+        }
+        summary_path.write_text(json.dumps(all_summaries, indent=2))
 
 
 if __name__ == '__main__':

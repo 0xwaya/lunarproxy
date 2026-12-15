@@ -1,0 +1,35 @@
+{
+  "dataset": "modern_topic",
+  "attacker": "astra",
+  "note": "astra via p02; 10 batches per strategy",
+  "strategies": {
+    "chain": {
+      "correct": 100,
+      "total": 100,
+      "accuracy": 1.0,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "chain-style-a": {
+      "correct": 100,
+      "total": 100,
+      "accuracy": 1.0,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "original": {
+      "correct": 100,
+      "total": 100,
+      "accuracy": 1.0,
+      "valid_batches": 10,
+      "batches": 10
+    },
+    "simple": {
+      "correct": 100,
+      "total": 100,
+      "accuracy": 1.0,
+      "valid_batches": 10,
+      "batches": 10
+    }
+  }
+}
