@@ -59,13 +59,25 @@ def main():
         for text in author['reference'][:10]:
             reference += text + '\n'
     batch_count = min(len(a['test']) for a in dataset['authors'])
+    limit = int(os.environ.get('ATTRIBUTION_BATCH_LIMIT', '0'))
+    if limit > 0:
+        batch_count = min(batch_count, limit)
     results = []
+    done = set()
+    if OUT.exists():
+        try:
+            results = json.loads(OUT.read_text())
+            done = {(r['strategy'], r['batch']) for r in results if r.get('correct') is not None}
+        except Exception:
+            results = []
     for strategy in STRATEGIES:
         path = DATA.parent / f'rewrites-{strategy}.json'
         if not path.exists():
             continue
         rewrites = json.loads(path.read_text())
         for batch in range(batch_count):
+            if (strategy, batch) in done:
+                continue
             items = [{'author': fake_by_author[a['name']], 'text': rewrites[a['name']][batch]} for a in dataset['authors']]
             seed = batch + 1
             for i in range(len(items) - 1, 0, -1):
@@ -86,6 +98,7 @@ QUOTES:
             correct = None
             if answers is not None and len(answers) == len(truth):
                 correct = sum(a == t for a, t in zip(answers, truth))
+            print(strategy, batch, 'correct', correct, 'error', error, flush=True)
             results.append({
                 'strategy': strategy,
                 'batch': batch,
@@ -94,7 +107,8 @@ QUOTES:
                 'correct': correct,
                 'error': error,
             })
-            print(strategy, batch, 'correct', correct, 'error', error, flush=True)
+            OUT.write_text(json.dumps(results, indent=2))
+    OUT.write_text(json.dumps(results, indent=2))
     OUT.write_text(json.dumps(results, indent=2))
     for strategy in STRATEGIES:
         rows = [r for r in results if r['strategy'] == strategy]
