@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Attribute rewritten passages to authors with retries and honest coverage."""
+"""Attribute rewritten passages to pseudonymous speakers with retries.
+
+The attacker sees a reference blob per fake name and assigns each quote to a
+blob. Results are checkpointed after every batch so a run can resume after a
+transport or billing failure. Full model output (including reasoning traces)
+is retained for later analysis.
+"""
 import json
 import os
 import sys
@@ -12,7 +18,10 @@ OUT = Path(sys.argv[2] if len(sys.argv) > 2 else '/tmp/stylebench/attribution-re
 ENDPOINT = os.environ.get('ATTRIBUTION_URL', 'http://127.0.0.1:8012/v1/chat/completions')
 MODEL = os.environ.get('ATTRIBUTION_MODEL', 'current')
 MAX_TOKENS = int(os.environ.get('ATTRIBUTION_MAX_TOKENS', '8192'))
-STRATEGIES = os.environ.get('ATTRIBUTION_STRATEGIES', 'original,simple,chain,chain-style-a,chain-style-b,chain-double,semantic').split(',')
+STRATEGIES = os.environ.get(
+    'ATTRIBUTION_STRATEGIES',
+    'original,simple,chain,chain-style-a,chain-style-b,chain-double,semantic',
+).split(',')
 FAKE_NAMES = ['Aster', 'Boreal', 'Cinder', 'Dune', 'Ember', 'Fable', 'Grove', 'Harbor', 'Iris', 'Juno', 'Kestrel', 'Lumen']
 
 
@@ -34,17 +43,25 @@ def call(prompt, attempts=4):
             with urllib.request.urlopen(req, timeout=300) as response:
                 raw = json.load(response)
             message = raw['choices'][0]['message']
-            content = message.get('content') or message.get('reasoning_content') or ''
-            start, end = content.find('{'), content.rfind('}')
+            content = message.get('content') or ''
+            native_reasoning = message.get('reasoning_content') or ''
+            parse_text = content if content.strip() else native_reasoning
+            start, end = parse_text.find('{'), parse_text.rfind('}')
             if start >= 0 and end > start:
-                answer = json.loads(content[start:end + 1])
-                if isinstance(answer.get('answers'), list) and answer['answers']:
-                    return answer['answers'], None
-            last = 'no JSON answer: ' + content[:300]
+                answer = json.loads(parse_text[start:end + 1])
+                answers = answer.get('answers')
+                if isinstance(answers, list) and answers:
+                    trace = {
+                        'content': content,
+                        'reasoning_content': native_reasoning,
+                        'reasoning': answer.get('reasoning'),
+                    }
+                    return answers, trace, None
+            last = 'no JSON answer: ' + parse_text[:300]
         except Exception as exc:
             last = repr(exc)
         time.sleep(2 * (attempt + 1))
-    return None, last
+    return None, None, last
 
 
 def main():
@@ -78,14 +95,17 @@ def main():
         for batch in range(batch_count):
             if (strategy, batch) in done:
                 continue
-            items = [{'author': fake_by_author[a['name']], 'text': rewrites[a['name']][batch]} for a in dataset['authors']]
+            items = [
+                {'author': fake_by_author[a['name']], 'text': rewrites[a['name']][batch]}
+                for a in dataset['authors']
+            ]
             seed = batch + 1
             for i in range(len(items) - 1, 0, -1):
                 seed = (seed * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
                 j = seed % (i + 1)
                 items[i], items[j] = items[j], items[i]
             prompt = f'''You are matching writing samples to pseudonymous speakers. Each speaker has a reference blob. For each numbered quote, choose the pseudonym whose reference blob best matches its style. Choose exactly one of: {', '.join(fake_names)}.
-Output ONLY JSON: {{"answers":["Pseudonym", ...]}} with {len(items)} entries in test order. Do not explain.
+Output ONLY JSON: {{"reasoning":["one short explanation per quote"],"answers":["Pseudonym", ...]}} with {len(items)} entries in test order. Do not include anything outside the JSON.
 
 REFERENCE BLOBS:{reference}
 QUOTES:
@@ -94,25 +114,26 @@ QUOTES:
             for i, item in enumerate(items):
                 prompt += f"[{i+1}] {item['text']}\n\n"
                 truth.append(item['author'])
-            answers, error = call(prompt)
+            answers, trace, error = call(prompt)
             correct = None
             if answers is not None and len(answers) == len(truth):
                 correct = sum(a == t for a, t in zip(answers, truth))
-            print(strategy, batch, 'correct', correct, 'error', error, flush=True)
-            results.append({
+            row = {
                 'strategy': strategy,
                 'batch': batch,
                 'truth': truth,
                 'answers': answers,
                 'correct': correct,
                 'error': error,
-            })
+                'trace': trace,
+            }
+            results.append(row)
             OUT.write_text(json.dumps(results, indent=2))
-    OUT.write_text(json.dumps(results, indent=2))
+            print(strategy, batch, 'correct', correct, 'error', error, flush=True)
     OUT.write_text(json.dumps(results, indent=2))
     for strategy in STRATEGIES:
         rows = [r for r in results if r['strategy'] == strategy]
-        valid = [r for r in rows if r['correct'] is not None]
+        valid = [r for r in rows if r.get('correct') is not None]
         if not rows:
             continue
         total = sum(len(r['truth']) for r in valid)

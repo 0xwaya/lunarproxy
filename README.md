@@ -238,6 +238,10 @@ Received response: [342 chars]
   extracts a language-independent meaning form and regenerates from it. The
   benchmark harness in `scripts/` and the opt-in Go tests compare these
   strategies with a no-rewrite control and pseudonym-to-blob attribution.
+  `fetch_topic_disjoint_modern.py` builds a modern corpus whose reference
+  blobs never share a story/question with the test quotes, and
+  `explain_tells.py` asks the attacker to justify correct matches and
+  clusters the recurring cues.
 - Before the rewritten request leaves lunarproxy, every system/developer
   message is replaced by one fixed canonical harness prompt. The pi profile
   is the static pi 1.0.0 default (tool instructions and rules, without docs
