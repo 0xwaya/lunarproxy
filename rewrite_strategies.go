@@ -342,9 +342,13 @@ func (rp *rewriterProxy) simpleTexts(ctx context.Context, model, apiKey, instruc
 }
 
 func (rp *rewriterProxy) rewriteTexts(ctx context.Context, texts []string, strategy, model, apiKey, instruction string) ([]string, error) {
+	var (
+		out []string
+		err error
+	)
 	switch strategy {
 	case strategySimple:
-		return rp.simpleTexts(ctx, model, apiKey, instruction, texts)
+		out, err = rp.simpleTexts(ctx, model, apiKey, instruction, texts)
 	case strategyChain, strategyChainStyleA, strategyChainStyleB:
 		styleRules := ""
 		switch strategy {
@@ -353,38 +357,36 @@ func (rp *rewriterProxy) rewriteTexts(ctx context.Context, texts []string, strat
 		case strategyChainStyleB:
 			styleRules = styleRulesB
 		}
-		out := make([]string, len(texts))
+		out = make([]string, len(texts))
 		for i, text := range texts {
-			rewritten, err := rp.chainRewrite(ctx, model, apiKey, text, styleRules)
+			out[i], err = rp.chainRewrite(ctx, model, apiKey, text, styleRules)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = rewritten
 		}
-		return out, nil
 	case strategyChainDouble:
-		out := make([]string, len(texts))
+		out = make([]string, len(texts))
 		for i, text := range texts {
-			rewritten, err := rp.chainDoubleRewrite(ctx, model, apiKey, text)
+			out[i], err = rp.chainDoubleRewrite(ctx, model, apiKey, text)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = rewritten
 		}
-		return out, nil
 	case strategySemantic:
-		out := make([]string, len(texts))
+		out = make([]string, len(texts))
 		for i, text := range texts {
-			rewritten, err := rp.semanticRewrite(ctx, model, apiKey, text)
+			out[i], err = rp.semanticRewrite(ctx, model, apiKey, text)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = rewritten
 		}
-		return out, nil
 	default:
 		return nil, fmt.Errorf("unknown rewriter strategy %q", strategy)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return rp.enforceRewriteConstraints(texts, out), nil
 }
 
 // extractRequestTexts reads the library's request envelope. The user content

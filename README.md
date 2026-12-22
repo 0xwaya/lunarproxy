@@ -96,7 +96,7 @@ it from a file; `none` clears) · `--shadenet-token-file` · `--shadenet-dir`
 (state dir with `config.toml`/`identity.json`; needed for `start` to spawn the
 proxy and for `deposit` to `init` a fresh identity) · `--shadenet-bin` ·
 `--zkapi-bin` · `--zkapi-config-dir` · `--zkapi-port` (default 8791) ·
-`--rewriter-url` / `--rewriter-model` (local rewriter LLM) ·
+`--rewriter-url` / `--rewriter-model` (local rewriter LLM; see rewriter model notes below) ·
 `--rewriter-api-key` · `--rewriter-notice reasoning|metadata|off` ·
 `--rewriter-instruction-file` · `--rewriter-strategy simple|chain|semantic|chain-style-a|chain-style-b|chain-double` ·
 `--api-key`
@@ -230,6 +230,16 @@ Received response: [342 chars]
   ... [214 chars]". Sending to remote model`; the first line reads
   `... Sending to rewrite`. The visible prelude label is
   `lunarproxy prompt rewrite`.
+- The rewriter model has to follow a reconstruction instruction and keep the
+  original question, numbers, and explicit answer limits. Small 7B-class
+  models such as `qwen2.5:7b` sometimes drop those constraints or change the
+  question; a stronger instruct model is more reliable. After each rewrite,
+  lunarproxy checks that explicit numbers and length/format directives from
+  the original prompt (`one sentence`, `one line`, `N words`, `N bullet
+  points`, and similar) are still present. If the rewrite dropped any, it
+  restores them on the rewritten text, logs
+  `Rewrite dropped constraints (...); restored them on the rewritten prompt.`,
+  and still sends the rewritten prompt rather than the original.
 - `--rewriter-strategy` selects the normalization strategy. `simple` is the
   original one-query control. `chain` (the default) detects the language,
   translates through Chinese (or English for Chinese sources), and translates

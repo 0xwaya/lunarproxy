@@ -1068,6 +1068,7 @@ func (rp *rewriterProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rp.writeResponse(w, resp.StatusCode, resp.Header, respBody)
 			return
 		}
+		respBody = rp.repairRewriterResponse(body, respBody)
 		rp.cache.put(key, cachedRewrite{status: resp.StatusCode, header: resp.Header.Clone(), body: append([]byte(nil), respBody...)})
 	}
 	rp.logRewrite(resp.StatusCode, respBody, false)
